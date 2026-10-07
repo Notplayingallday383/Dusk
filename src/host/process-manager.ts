@@ -165,6 +165,17 @@ export interface ProcessManagerOptions {
   nativePackageReplacements?: NativePackageReplacementEntries;
   /** Enables a host-supplied SSH bridge over the configured MoonBeam relay. */
   ssh?: SshOptions;
+  /** Optional diagnostic sink for command lifecycle tracing. */
+  debug?: (event: ProcessManagerDebugEvent) => void;
+}
+
+export interface ProcessManagerDebugEvent {
+  event: string;
+  pid?: number;
+  cmd?: string;
+  args?: string[];
+  pty?: boolean;
+  detail?: Record<string, unknown>;
 }
 
 export type { DpmWasmCommand } from './dpm-wasm';
@@ -262,7 +273,7 @@ export class ProcessManager {
   public get streamRegistry(): StreamRegistry {
     return this.streamRegistryImpl;
   }
-  private ptyManager: PtyManager = createPtyManager();
+  private ptyManager: PtyManager;
   private dispatchByPid = new Map<number, (js: string) => void>();
   private fdTables = new Map<number, FDTable>();
   private fsWatchSubscriptions = new Map<number, Map<number, () => void>>();
@@ -325,6 +336,7 @@ export class ProcessManager {
   private dpmTransactions = new Map<string, Promise<void>>();
   private nextDpmTransactionId = 0;
   private readonly nativePackageRegistry: NativePackageRegistry;
+  private readonly debug: ProcessManagerOptions['debug'];
 
   constructor(
     fs: FSBackend,
@@ -342,6 +354,12 @@ export class ProcessManager {
     this.dpmWasm = options.dpmWasm;
     this.dpmFetch = options.dpmFetch;
     this.dpmFetchBytes = options.dpmFetchBytes;
+    this.debug = options.debug;
+    this.ptyManager = createPtyManager((event) => {
+      const data: { pid: number; detail?: Record<string, unknown> } = { pid: event.pid };
+      if (event.detail) data.detail = event.detail;
+      this.trace(`pty-${event.event}`, data);
+    });
     const defaultNativePackageReplacements: readonly NativePackageReplacementEntry[] = [
       ['esbuild', esbuildWasmReplacementSource],
       ['rollup', rollupBrowserReplacementSource, { packageVersion: '4.20.0', packagePathSuffix: '/node_modules/vite/node_modules/rollup', packageEntryPath: 'dist/rollup.js' }],
@@ -551,10 +569,16 @@ export class ProcessManager {
 
   registerHostBinary(name: string, binary: HostBinary): void {
     this.hostBinaries.set(name, binary);
+    this.trace('host-register', { cmd: name });
   }
 
   registerStreamingHostBinary(name: string, binary: StreamingHostBinary): void {
     this.streamingHostBinaries.set(name, binary);
+    this.trace('streaming-host-register', { cmd: name });
+  }
+
+  private trace(event: string, data: Omit<ProcessManagerDebugEvent, 'event'> = {}): void {
+    try { this.debug?.({ event, ...data }); } catch { /* diagnostics must not affect execution */ }
   }
 
   registerAlias(name: string, target: string, args: string[] = []): void {
@@ -627,6 +651,10 @@ export class ProcessManager {
 
   hasBinary(name: string): boolean {
     return this.binaries.has(name) || this.lazyLoaders.has(name) || this.hostBinaries.has(name) || this.streamingHostBinaries.has(name) || this.aliases.has(name);
+  }
+
+  hasHostBinary(name: string): boolean {
+    return this.hostBinaries.has(name);
   }
 
   getBinarySource(name: string): string | undefined {
@@ -831,10 +859,23 @@ export class ProcessManager {
 
   async spawn(cmd: string, args: string[] = [], options: SpawnOptions = {}): Promise<DuskProcessHandle> {
     ({ cmd, args } = this.resolveAlias(cmd, args));
+    // Explicit host registrations must take precedence over the JSH wrapper
+    // optimization. Otherwise a registered host binary can be visible through
+    // listBinaries() but never receive its invocation.
+    const hostBinary = this.hostBinaries.get(cmd);
+    const streamingHostBinary = this.streamingHostBinaries.get(cmd);
     // Fold JSH-wrapper spawns into a direct dsh -c invocation before we
     // allocate a pid or a worker. See maybeElideJshWrapper for rationale.
-    ({ cmd, args } = this.maybeElideJshWrapper(cmd, args));
+    if (!hostBinary && !streamingHostBinary) {
+      ({ cmd, args } = this.maybeElideJshWrapper(cmd, args));
+    }
     const pid = this.nextPid++;
+    this.trace('spawn', { pid, cmd, args, pty: !!options.pty, detail: {
+      hostBinary: !!hostBinary,
+      streamingHostBinary: !!streamingHostBinary,
+      cwd: options.cwd ?? '/',
+      stdinBytes: normalizeStdin(options.stdin)?.byteLength ?? 0,
+    } });
     const stdinBytes = normalizeStdin(options.stdin);
 
     let stdoutController: ReadableStreamDefaultController<Uint8Array> | null = null;
@@ -921,8 +962,8 @@ export class ProcessManager {
       drainStderrHostWrites();
     });
 
-    const streamingHostBinary = this.streamingHostBinaries.get(cmd);
     if (streamingHostBinary) {
+      this.trace('streaming-host-start', { pid, cmd, args, pty: !!options.pty });
       let stdinController!: ReadableStreamDefaultController<Uint8Array>;
       let stdinClosed = false;
       const stdinWrites: { chunk: Uint8Array; resolve: () => void }[] = [];
@@ -959,6 +1000,7 @@ export class ProcessManager {
       };
       const finish = (status: number, discardOutput = false): void => {
         if (settled) return;
+        this.trace('streaming-host-finish', { pid, cmd, detail: { status, discardOutput } });
         settled = true;
         closeStdin();
         if (discardOutput) {
@@ -1019,13 +1061,110 @@ export class ProcessManager {
         stdout: (chunk) => trackHostWrite(writeStdout(chunk)),
         stderr: (chunk) => trackHostWrite(writeStderr(chunk)),
       })).then((hostProcess) => {
+        this.trace('streaming-host-created', { pid, cmd });
         if (settled) {
           try { hostProcess.kill(); } catch { /* best-effort termination */ }
           return;
         }
         process = hostProcess;
         void hostProcess.exit.then(finish, () => finish(1));
-      }, () => finish(1));
+      }, (error) => {
+        this.trace('streaming-host-error', { pid, cmd, detail: { error: String(error) } });
+        finish(1);
+      });
+      return handle;
+    }
+
+    if (hostBinary) {
+      this.trace('host-start', { pid, cmd, args, pty: !!options.pty, detail: {
+        ptyOptions: options.pty === true ? true : (options.pty ?? false),
+      } });
+      let masterPty: Pty | undefined;
+      if (options.pty) {
+        const ptyOpts = typeof options.pty === 'object' ? options.pty : {};
+        masterPty = this.ptyManager.attach(pid, ptyOpts);
+        this.trace('pty-attach', { pid, cmd, pty: true, detail: ptyOpts });
+      }
+      let settled = false;
+      let resolveExit!: (status: number) => void;
+      const exit = new Promise<number>((resolve) => { resolveExit = resolve; });
+      const stdinClosed = { value: false };
+      const handle: DuskProcessHandle = {
+        pid,
+        exit,
+        stdin: {
+          write: async () => {},
+          close: async () => { stdinClosed.value = true; },
+        },
+        stdout,
+        stderr,
+        kill: () => {
+          if (settled) return;
+          settled = true;
+          closeStdout();
+          closeStderr();
+          if (masterPty) this.ptyManager.detach(pid);
+          this.trace('pty-detach', { pid, cmd, detail: { killed: true } });
+          this.processes.delete(pid);
+          resolveExit(137);
+        },
+        ...(masterPty ? { master: masterPty } : {}),
+      };
+      const env = new Map<string, string>(Object.entries(options.env ?? {}));
+      const explicitParent = (options as InternalSpawnOptions)._parentPid;
+      const parentPid = explicitParent !== undefined ? explicitParent : (this.processes.get(0)?.pid ?? 0);
+      this.processes.set(pid, {
+        pid, ppid: parentPid, pgid: pid, sid: pid, handle,
+        stdinBuffer: [], stdinClosed: false,
+        argv: [cmd, ...args], argv0: cmd, execPath: cmd,
+        env, cwd: options.cwd ?? '/', title: cmd, startTime: Date.now(), signalListeners: new Set(),
+      });
+      void Promise.resolve().then(async () => {
+        const input = normalizeStdin(options.stdin);
+        const result = await hostBinary({
+          args,
+          cwd: options.cwd ?? '/',
+          env: options.env ?? {},
+          ...(input ? { stdin: input } : {}),
+        });
+        this.trace('host-return', { pid, cmd, pty: !!options.pty, detail: {
+          status: result.status ?? 0,
+          stdoutBytes: typeof result.stdout === 'string' ? new TextEncoder().encode(result.stdout).byteLength : (result.stdout?.byteLength ?? 0),
+          stderrBytes: typeof result.stderr === 'string' ? new TextEncoder().encode(result.stderr).byteLength : (result.stderr?.byteLength ?? 0),
+        } });
+        if (settled) return;
+        const toBytes = (data: string | Uint8Array | undefined): Uint8Array =>
+          data instanceof Uint8Array ? data : new TextEncoder().encode(data ?? '');
+        const stdoutBytes = toBytes(result.stdout);
+        const stderrBytes = toBytes(result.stderr);
+        if (stdoutBytes.length) {
+          enqueueStdout(stdoutBytes);
+          if (masterPty) masterPty.slaveWrite(stdoutBytes);
+        }
+        if (stderrBytes.length) {
+          enqueueStderr(stderrBytes);
+          if (masterPty) masterPty.slaveWrite(stderrBytes);
+        }
+        settled = true;
+        closeStdout();
+        closeStderr();
+        if (masterPty) this.ptyManager.detach(pid);
+        this.trace('pty-detach', { pid, cmd, detail: { killed: false } });
+        this.processes.delete(pid);
+        this.trace('host-finish', { pid, cmd, detail: { status: result.status ?? 0 } });
+        resolveExit(result.status ?? 0);
+      }).catch((error) => {
+        this.trace('host-error', { pid, cmd, detail: { error: String(error) } });
+        if (settled) return;
+        settled = true;
+        closeStdout();
+        closeStderr();
+        if (masterPty) this.ptyManager.detach(pid);
+        this.trace('pty-detach', { pid, cmd, detail: { error: true } });
+        this.processes.delete(pid);
+        this.trace('host-finish', { pid, cmd, detail: { status: 1, error: String(error) } });
+        resolveExit(1);
+      });
       return handle;
     }
 
@@ -1180,7 +1319,6 @@ export class ProcessManager {
 
   async spawnSync(cmd: string, args: string[] = [], options: SpawnOptions = {}): Promise<SpawnSyncResult> {
     ({ cmd, args } = this.resolveAlias(cmd, args));
-    ({ cmd, args } = this.maybeElideJshWrapper(cmd, args));
     const hostBinary = this.hostBinaries.get(cmd);
     if (hostBinary) {
       const context: HostBinaryContext = {
@@ -1199,6 +1337,7 @@ export class ProcessManager {
         stderr: toBytes(result.stderr),
       };
     }
+    ({ cmd, args } = this.maybeElideJshWrapper(cmd, args));
     const pid = this.nextPid++;
     const stdoutChunks: Uint8Array[] = [];
     const stderrChunks: Uint8Array[] = [];
@@ -1380,10 +1519,25 @@ export class ProcessManager {
     };
 
     return {
+      'dsh.hostBinaryAttempt': (m, send) => {
+        this.trace('dsh-host-binary-attempt', {
+          ...(callerPid === undefined ? {} : { pid: callerPid }),
+          cmd: m['command'] as string,
+          args: (m['args'] as string[]) ?? [],
+        });
+        send({ value: true });
+      },
       'process.spawn': (m, send) => {
         void (async () => {
           try {
             const opts = (m['options'] as SpawnOptions) ?? {};
+            this.trace('ipc-spawn-request', {
+              ...(callerPid === undefined ? {} : { pid: callerPid }),
+              cmd: m['command'] as string,
+              args: (m['args'] as string[]) ?? [],
+              pty: !!opts.pty,
+              detail: callerPid === undefined ? {} : { callerPid },
+            });
             if (callerPid !== undefined) (opts as SpawnOptions & { _parentPid?: number })._parentPid = callerPid;
             const proc = await this.spawn(
               m['command'] as string,
@@ -1393,14 +1547,24 @@ export class ProcessManager {
             const stdoutStreamId = this.streamRegistryImpl.allocate();
             const stderrStreamId = this.streamRegistryImpl.allocate();
             send({ value: { pid: proc.pid, stdoutStreamId, stderrStreamId } });
+            this.trace('ipc-spawn-response', { pid: proc.pid, cmd: m['command'] as string });
             pipeChildToParent(proc, stdoutStreamId, stderrStreamId);
-          } catch (e) { send({ error: formatErr(e) }); }
+          } catch (e) {
+            this.trace('ipc-spawn-error', { cmd: m['command'] as string, detail: { error: String(e) } });
+            send({ error: formatErr(e) });
+          }
         })();
       },
       'process.spawnSync': (m, send) => {
         void (async () => {
           try {
             const opts = ((m['options'] as SpawnOptions) ?? {}) as InternalSpawnOptions;
+            this.trace('ipc-spawnSync-request', {
+              ...(callerPid === undefined ? {} : { pid: callerPid }),
+              cmd: m['command'] as string,
+              args: (m['args'] as string[]) ?? [],
+              detail: callerPid === undefined ? {} : { callerPid },
+            });
             const notifyParent = callerPid !== undefined && this.processes.get(callerPid)?.signalListeners.has('SIGCHLD');
             if (notifyParent) opts._parentPid = callerPid;
             let emitChildExit: (() => void) | undefined;
@@ -1411,10 +1575,14 @@ export class ProcessManager {
               opts,
             );
             send({ value: { stdout: Array.from(r.stdout), stderr: Array.from(r.stderr), status: r.status } });
+            this.trace('ipc-spawnSync-response', { ...(callerPid === undefined ? {} : { pid: callerPid }), cmd: m['command'] as string, detail: { status: r.status } });
             // Let the SAB caller consume its result before a child-exit
             // dispatch can start a secondary evaluation in that same engine.
             if (emitChildExit) setTimeout(emitChildExit, 0);
-          } catch (e) { send({ error: formatErr(e) }); }
+          } catch (e) {
+            this.trace('ipc-spawnSync-error', { ...(callerPid === undefined ? {} : { pid: callerPid }), cmd: m['command'] as string, detail: { error: String(e) } });
+            send({ error: formatErr(e) });
+          }
         })();
       },
       'process.stdinWrite': (m, send) => {
@@ -2512,6 +2680,19 @@ export class ProcessManager {
         const raw = m['raw'] as boolean;
         const pty = this.ptyManager.get(pid);
         if (pty) pty.setRawMode(raw);
+        ok(send, true);
+      },
+      'tty.setHistory': (m, send) => {
+        const pid = (m['pid'] as number | undefined) ?? forPid ?? 0;
+        const entries = m['entries'] as string[] | undefined;
+        const pty = this.ptyManager.get(pid);
+        if (pty && Array.isArray(entries)) {
+          let index = entries.length;
+           pty.setHistory((direction) => {
+             index = direction === 'previous' ? Math.max(0, index - 1) : Math.min(entries.length, index + 1);
+             return index < entries.length ? entries[index]! : undefined;
+           });
+        }
         ok(send, true);
       },
       'tty.resize': (m, send) => {

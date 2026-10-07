@@ -268,6 +268,8 @@ const buildSyntheticDev = (): FSBackend => {
 export const createLayoutBackend = async (opts: LayoutOptions): Promise<FSBackend> => {
   const { ephemeral, persistent, processManager: pm, user, hostname } = opts;
   const homeMount = `/home/${user}`;
+  const appsMount = '/apps';
+  const systemMount = '/system';
   const projectMount = '/project';
 
   // Seed ephemeral /etc
@@ -285,7 +287,6 @@ export const createLayoutBackend = async (opts: LayoutOptions): Promise<FSBacken
   for (const d of ['/tmp', '/root', '/var', '/home']) {
     if (!(await ephemeral.exists(d))) await ephemeral.mkdir(d);
   }
-  if (!(await persistent.exists(projectMount))) await persistent.mkdir(projectMount);
 
   const syntheticBin = buildSyntheticBin(pm);
   const syntheticProc = buildSyntheticProc(pm);
@@ -293,9 +294,12 @@ export const createLayoutBackend = async (opts: LayoutOptions): Promise<FSBacken
 
   const mounts: MountResolver[] = [
     { prefix: '/bin', backend: syntheticBin, backendPrefix: '/', match: (p) => p === '/bin' || p.startsWith('/bin/') },
+    { prefix: '/system/bin', backend: syntheticBin, backendPrefix: '/', match: (p) => p === '/system/bin' || p.startsWith('/system/bin/') },
     { prefix: '/proc', backend: syntheticProc, backendPrefix: '/', match: (p) => p === '/proc' || p.startsWith('/proc/') },
     { prefix: '/dev', backend: syntheticDev, backendPrefix: '/', match: (p) => p === '/dev' || p.startsWith('/dev/') },
-    { prefix: homeMount, backend: persistent, backendPrefix: '/', match: (p) => p === homeMount || p.startsWith(homeMount + '/') },
+    { prefix: '/apps', backend: persistent, backendPrefix: '/apps', match: (p) => p === '/apps' || p.startsWith('/apps/') },
+    { prefix: '/system', backend: persistent, backendPrefix: '/system', match: (p) => p === '/system' || p.startsWith('/system/') },
+    { prefix: homeMount, backend: persistent, backendPrefix: homeMount, match: (p) => p === homeMount || p.startsWith(homeMount + '/') },
     { prefix: projectMount, backend: persistent, backendPrefix: projectMount, match: (p) => p === projectMount || p.startsWith(projectMount + '/') },
   ];
 
@@ -353,6 +357,11 @@ export const createLayoutBackend = async (opts: LayoutOptions): Promise<FSBacken
     },
     async readdir(path, caller) {
       const n = norm(path);
+      if (n === '/') {
+        const entries = new Set(await ephemeral.readdir('/', caller));
+        for (const mount of mounts) entries.add(mount.prefix.split('/')[1]!);
+        return [...entries].sort();
+      }
       if (n === '/home') return [user];
       const m = pickMount(n);
       if (m) return m.backend.readdir(pathForMount(n, m), caller);
@@ -372,6 +381,7 @@ export const createLayoutBackend = async (opts: LayoutOptions): Promise<FSBacken
     },
     async exists(path, caller) {
       const n = norm(path);
+      if (n === '/') return true;
       if (n === '/home') return true;
       const m = pickMount(n);
       if (m) return m.backend.exists(pathForMount(n, m), caller);
@@ -379,6 +389,7 @@ export const createLayoutBackend = async (opts: LayoutOptions): Promise<FSBacken
     },
     async stat(path, caller) {
       const n = norm(path);
+      if (n === '/') return staticStat(false, true);
       if (n === '/home') return staticStat(false, true);
       const m = pickMount(n);
       if (m) return m.backend.stat(pathForMount(n, m), caller);

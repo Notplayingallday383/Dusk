@@ -32,6 +32,9 @@ type ProcessGlobal = {
 };
 
 type FsGlobal = {
+  promises: {
+    readFile: (path: string) => Promise<string>;
+  };
   readFile: (path: string) => string;
   writeFile: (path: string, data: string) => void;
   readdir: (path: string) => string[];
@@ -40,11 +43,72 @@ type FsGlobal = {
   stat: (path: string) => { isFile: boolean; isDirectory: boolean; size?: number };
 };
 
+type TerbiumSettings = {
+  version?: string;
+  accent?: string;
+  'accent-color'?: string;
+  accentColor?: string;
+  theme?: string;
+  'host-name'?: string;
+};
+
 const getProc = (): ProcessGlobal | undefined =>
   (globalThis as Record<string, unknown>)['process'] as ProcessGlobal | undefined;
 
 const getFs = (): FsGlobal | undefined =>
   (globalThis as Record<string, unknown>)['__fs'] as FsGlobal | undefined;
+
+const readTerbiumSettings = async (fs: FsGlobal | undefined, path: string): Promise<TerbiumSettings | null> => {
+  if (!fs) return null;
+  try {
+    const value: unknown = JSON.parse(await fs.promises.readFile(path));
+    return value && typeof value === 'object' ? value as TerbiumSettings : null;
+  } catch {
+    return null;
+  }
+};
+
+const normalizeAccent = (accent: string | undefined): string | null => {
+  if (!accent) return null;
+  const value = accent.trim();
+  if (/^#[0-9a-f]{6}$/i.test(value)) return value;
+  if (/^#[0-9a-f]{3}$/i.test(value)) return '#' + value.slice(1).split('').map((part) => part + part).join('');
+  return null;
+};
+
+const ansiColor = (hex: string): string => {
+  const value = Number.parseInt(hex.slice(1), 16);
+  return `\x1b[38;2;${(value >> 16) & 255};${(value >> 8) & 255};${value & 255}m`;
+};
+
+const historyPath = (proc: ProcessGlobal): string => {
+  const home = proc.env.HOME || `/home/${proc.env.USER || 'terbium'}`;
+  return `${home.replace(/\/$/, '')}/.bash_history`;
+};
+
+const readFirstSettings = async (fs: FsGlobal | undefined, paths: string[]): Promise<TerbiumSettings | null> => {
+  for (const path of paths) {
+    const settings = await readTerbiumSettings(fs, path);
+    if (settings) return settings;
+  }
+  return null;
+};
+
+const loadHistory = (fs: FsGlobal | undefined, proc: ProcessGlobal): string[] => {
+  if (!fs) return [];
+  try {
+    return fs.readFile(historyPath(proc)).split('\n').filter((line) => line.length > 0);
+  } catch {
+    return [];
+  }
+};
+
+const saveHistory = (fs: FsGlobal | undefined, proc: ProcessGlobal, history: string[]): void => {
+  if (!fs) return;
+  try {
+    fs.writeFile(historyPath(proc), history.slice(-1000).join('\n') + (history.length > 0 ? '\n' : ''));
+  } catch { /* History persistence must not terminate the shell. */ }
+};
 
 const readStdinSync = (): Uint8Array | null => {
   const ipc = (globalThis as { ipc?: { send: (m: unknown) => { value?: unknown; error?: string } } }).ipc;
@@ -120,6 +184,30 @@ const composeNpmPath = (cwd: string, basePath: string): string => {
   }
   for (const entry of basePath.split(':')) add(entry);
   return entries.join(':');
+};
+
+const runRegisteredHostBinary = (script: string, proc: ProcessGlobal): { stdout: string; stderr: string; status: number } | null => {
+  const match = /^(\/\S+|\S+)(?:\s+([\s\S]*))?$/.exec(script.trim());
+  if (!match) return null;
+  const command = match[1]!;
+  const name = command.startsWith('/') ? command : `/bin/${command}`;
+  const ipc = (globalThis as { ipc?: { send: (message: unknown) => { value?: unknown; error?: string } } }).ipc;
+  if (!ipc) return null;
+  const args = match[2] ? match[2].trim().split(/\s+/).filter(Boolean) : [];
+  const response = ipc.send({
+    f: 'process.spawnSync',
+    command: name,
+    args,
+    options: { cwd: proc.cwd(), env: proc.env ?? {} },
+  });
+  try {
+    const debug = (globalThis as { ipc?: { send: (message: unknown) => unknown } }).ipc;
+    debug?.send({ f: 'dsh.hostBinaryAttempt', command: name, args });
+  } catch { /* diagnostics only */ }
+  if (response.error || !response.value) return null;
+  const result = response.value as { stdout?: number[]; stderr?: number[]; status?: number };
+  const decode = (bytes?: number[]): string => bytes ? String.fromCharCode(...bytes) : '';
+  return { stdout: decode(result.stdout), stderr: decode(result.stderr), status: result.status ?? 0 };
 };
 
 const runOnce = async (
@@ -365,13 +453,54 @@ const runInteractive = async (bash: Bash): Promise<number> => {
     }
   };
 
+  const fs = getFs();
+  const env = proc.env ?? {};
+  const user = env.USER || env.LOGNAME || 'terbium';
+  const userSettings = await readFirstSettings(fs, [
+    `/home/${user}/settings.json`,
+    `/apps/user/${user}/settings.json`,
+  ]);
+  const systemSettings = await readFirstSettings(fs, [
+    '/system/etc/terbium/settings.json',
+    '/etc/terbium/settings.json',
+  ]);
+  const hostname = systemSettings?.['host-name'] || env.HOSTNAME || 'duskjs';
+  const version = systemSettings?.version || env.TERBIUM_VERSION || 'unknown';
+  const accent = normalizeAccent(
+    env.TERBIUM_ACCENT || userSettings?.accent || userSettings?.['accent-color'] || userSettings?.accentColor ||
+    systemSettings?.accent || systemSettings?.['accent-color'] || systemSettings?.accentColor,
+  );
+  const reset = '\x1b[0m';
+  const white = '\x1b[97m';
+  const prompt = (): string => {
+    const cwd = dshCwdState ?? proc.cwd();
+    const identity = accent ? `${ansiColor(accent)}${user}@${hostname}${reset}` : `${user}@${hostname}`;
+    return `${identity} ${white}~ ${cwd}: ${reset}`;
+  };
+
+  const history = loadHistory(fs, proc);
+  let historyIndex = history.length;
+  const pty = (globalThis as { process?: { pty?: { setHistory?: (entries: string[]) => void } } }).process?.pty;
+  pty?.setHistory?.(history);
   let exitCode = 0;
+  stdout.write(`${white}TerbiumOS [Version: ${version}]${reset}\n`);
+  stdout.write(`${white}Type 'help' for a list of commands.${reset}\n`);
   while (true) {
-    stdout.write('dsh$ ');
+    stdout.write(prompt());
     const line = await readLine();
     if (line === null) break;
     const script = line.trim();
     if (script.length === 0) continue;
+    if (script === 'history -c') {
+      history.length = 0;
+      historyIndex = 0;
+      saveHistory(fs, proc, history);
+      continue;
+    }
+    if (history.length === 0 || history[history.length - 1] !== script) history.push(script);
+    historyIndex = history.length;
+    pty?.setHistory?.(history);
+    saveHistory(fs, proc, history);
     if (script === 'exit' || script === 'quit') {
       stdout.write('\n');
       return exitCode;
@@ -388,7 +517,14 @@ const runInteractive = async (bash: Bash): Promise<number> => {
       continue;
     }
     try {
-      exitCode = await runOnce(bash, script, '');
+      const hostResult = runRegisteredHostBinary(script, proc);
+      if (hostResult) {
+        if (hostResult.stdout) stdout.write(hostResult.stdout);
+        if (hostResult.stderr) stderr.write(hostResult.stderr);
+        exitCode = hostResult.status;
+      } else {
+        exitCode = await runOnce(bash, script, '');
+      }
     } catch (e) {
       stderr.write('dsh: ' + String(e) + '\n');
       exitCode = 2;
@@ -435,7 +571,7 @@ export const main = async (): Promise<number> => {
   }
 
   if (showHelp) {
-    proc.stdout.write('dsh — Dusk SHell (powered by just-bash)\n');
+    proc.stdout.write('Terbium DSH — Terbium Shell (powered by just-bash)\n');
     proc.stdout.write('Usage: dsh [-c script] [script-file] [args...]\n');
     proc.stdout.write('Options:\n');
     proc.stdout.write('  -c script     Run inline script and exit\n');
@@ -447,7 +583,13 @@ export const main = async (): Promise<number> => {
   }
 
   if (showVersion) {
-    proc.stdout.write('dsh (Dusk SHell / just-bash 3.0.2)\n');
+    const fsForVersion = getFs();
+    let version = proc.env.TERBIUM_VERSION || 'unknown';
+    if (fsForVersion) {
+      const settings = await readFirstSettings(fsForVersion, ['/system/etc/terbium/settings.json', '/etc/terbium/settings.json']);
+      version = settings?.version || version;
+    }
+    proc.stdout.write(`TerbiumOS [Version: ${version}]\n`);
     if (proc.exit) proc.exit(0);
     return 0;
   }

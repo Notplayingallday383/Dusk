@@ -56,7 +56,7 @@ test('/bin/sh spawned with no args prints prompt and executes lines from stdin',
 test('/bin/sh interactive mode: cd persists across commands', async () => {
   const out: string[] = [];
   const repl = await bootRepl((t) => out.push(t), { fs: 'memory' });
-  // /bin/sh now points to dsh, which prompts with "dsh$ " (not "$ ").
+  // /bin/sh now points to dsh, which uses the Terbium DSH prompt.
   // Spawn with a PTY so dsh's cooked-mode reader works.
   const sh = await repl.processManager.spawn('/bin/sh', [], {
     cwd: '/',
@@ -86,7 +86,7 @@ test('/bin/sh interactive mode: cd persists across commands', async () => {
     return collected.indexOf(marker) !== -1;
   };
 
-  await waitFor('dsh$ ');
+  await waitFor('Terbium DSH');
   const encoder = new TextEncoder();
   await sh.stdin.write(encoder.encode('cd /tmp\n'));
   await sh.stdin.write(encoder.encode('pwd\n'));

@@ -337,7 +337,7 @@ test.skip('node REPL: top-level await resolves', async () => {
   };
 
   try {
-    expect(await waitFor('dsh$ ')).toBe(true);
+    expect(await waitFor('Terbium DSH')).toBe(true);
     await send('node');
     expect(await waitFor('Welcome to DuskJS node REPL')).toBe(true);
     await waitFor('> ');
@@ -388,7 +388,7 @@ test.skip('node REPL: error prints name:message header', async () => {
   const send = async (t: string) => sh.stdin.write(encoder.encode(t + '\n'));
 
   try {
-    await waitFor('dsh$ ');
+    await waitFor('Terbium DSH');
     await send('node');
     await waitFor('> ');
     await send('throw new Error("unique-repl-marker")');

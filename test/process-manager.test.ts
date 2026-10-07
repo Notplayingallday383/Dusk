@@ -58,6 +58,53 @@ test('ProcessManager invokes network cleanup when a spawned process exits', asyn
   expect(cleaned).toEqual([1]);
 }, 60_000);
 
+test('ProcessManager gives registered host binaries priority over JSH wrapper elision', async () => {
+  const pm = new ProcessManager(createMemoryBackend());
+  let invoked = false;
+  pm.registerHostBinary('/bin/grep', ({ args }) => {
+    invoked = true;
+    return { status: 0, stdout: `host grep ${args[0]}\n` };
+  });
+
+  const result = await pm.spawnSync('/bin/grep', ['pattern'], { cwd: '/' });
+
+  expect(invoked).toBe(true);
+  expect(new TextDecoder().decode(result.stdout)).toBe('host grep pattern\n');
+}, 60_000);
+
+test('ProcessManager executes a host binary through PTY and exposes output on both channels', async () => {
+  const events: string[] = [];
+  const pm = new ProcessManager(createMemoryBackend(), {}, {}, {
+    debug: (event) => events.push(event.event),
+  });
+  pm.registerHostBinary('/bin/sysfetch', () => ({ status: 0, stdout: 'sysfetch-ok\n' }));
+
+  const proc = await pm.spawn('/bin/sysfetch', ['--minimal'], {
+    cwd: '/',
+    pty: { cols: 80, rows: 24 },
+  });
+  const ptyOutput: Uint8Array[] = [];
+  proc.master?.onMasterData((chunk) => ptyOutput.push(chunk));
+  const streamReader = proc.stdout.getReader();
+  const streamOutput: Uint8Array[] = [];
+  while (true) {
+    const result = await streamReader.read();
+    if (result.done) break;
+    streamOutput.push(result.value);
+  }
+  expect(await proc.exit).toBe(0);
+  const join = (chunks: Uint8Array[]): Uint8Array => {
+    const size = chunks.reduce((total, chunk) => total + chunk.byteLength, 0);
+    const result = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of chunks) { result.set(chunk, offset); offset += chunk.byteLength; }
+    return result;
+  };
+  expect(new TextDecoder().decode(join(ptyOutput))).toBe('sysfetch-ok\r\n');
+  expect(new TextDecoder().decode(join(streamOutput))).toBe('sysfetch-ok\n');
+  expect(events).toEqual(expect.arrayContaining(['host-start', 'pty-attach', 'host-return', 'pty-detach', 'host-finish']));
+}, 60_000);
+
 test('ProcessManager runs trusted host binaries without a WASM engine', async () => {
   const pm = new ProcessManager(createMemoryBackend());
   pm.registerHostBinary('/bin/hello', ({ args }) => ({ status: 0, stdout: `hello ${args[0]}\n` }));
@@ -88,7 +135,7 @@ test('ProcessManager streams a registered host binary without a WASM engine', as
       return 0;
     })();
     return { exit, kill: () => { disconnects++; } };
-  });
+});
 
   const proc = await pm.spawn('/bin/ssh', ['host'], { cwd: '/' });
   const stdout = proc.stdout.getReader();
@@ -105,6 +152,26 @@ test('ProcessManager streams a registered host binary without a WASM engine', as
   expect((await stderr.read()).done).toBe(true);
   expect(disconnects).toBe(0);
 }, 60_000);
+
+test('ProcessManager spawns a registered host binary asynchronously', async () => {
+  const pm = new ProcessManager(createMemoryBackend());
+  pm.registerHostBinary('/bin/hello-async', ({ args }) => ({ status: 0, stdout: `hello ${args[0]}\n` }));
+  const proc = await pm.spawn('/bin/hello-async', ['dusk'], { cwd: '/', pty: true });
+  const ptyChunks: Uint8Array[] = [];
+  proc.master?.onMasterData((chunk) => ptyChunks.push(chunk));
+  const chunks: Uint8Array[] = [];
+  const reader = proc.stdout.getReader();
+  while (true) {
+    const result = await reader.read();
+    if (result.done) break;
+    chunks.push(result.value);
+  }
+  await proc.exit;
+  const decode = (parts: Uint8Array[]): string => new TextDecoder().decode(parts.reduce((a, b) => new Uint8Array([...a, ...b]), new Uint8Array()));
+  expect(decode(chunks)).toBe('hello dusk\n');
+  expect(decode(ptyChunks)).toBe('hello dusk\r\n');
+  expect(await proc.exit).toBe(0);
+});
 
 test('ProcessManager kills a registered streaming host binary', async () => {
   const pm = new ProcessManager(createMemoryBackend());

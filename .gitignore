@@ -12,3 +12,5 @@ docs/
 graphify-out/
 *.tgz
 !test/fixtures/**/*.tgz
+release.tgz
+.release-stage

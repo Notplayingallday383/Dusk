@@ -67,13 +67,13 @@ const startJsh = async (options: {
 
 test('dsh interactive: prompt appears on boot', async () => {
   const j = await startJsh();
-  expect(await j.waitFor('dsh$ ')).toBe(true);
+  expect(await j.waitFor('Terbium DSH')).toBe(true);
   await j.cleanup();
 }, 60_000);
 
 test('dsh interactive: echo hello via stdin', async () => {
   const j = await startJsh();
-  await j.waitFor('dsh$ ');
+  await j.waitFor('Terbium DSH');
   await j.send('echo hello');
   expect(await j.waitFor('hello')).toBe(true);
   await j.cleanup();
@@ -81,7 +81,7 @@ test('dsh interactive: echo hello via stdin', async () => {
 
 test('dsh interactive: multiple commands in sequence', async () => {
   const j = await startJsh();
-  await j.waitFor('dsh$ ');
+  await j.waitFor('Terbium DSH');
   await j.send('echo one');
   expect(await j.waitFor('one')).toBe(true);
   await j.send('echo two');
@@ -93,9 +93,9 @@ test('dsh interactive: multiple commands in sequence', async () => {
 
 test('dsh interactive: variable persistence across prompts', async () => {
   const j = await startJsh();
-  await j.waitFor('dsh$ ');
+  await j.waitFor('Terbium DSH');
   await j.send('x=42');
-  await j.waitFor('dsh$ '); // wait for next prompt
+  await j.waitFor('Terbium DSH'); // wait for next prompt
   // Note: our runInteractive spawns a fresh Bash per line, so vars DO NOT
   // persist. This test documents that limitation.
   await j.send('echo $x');
@@ -112,11 +112,11 @@ test('dsh interactive: variable persistence across prompts', async () => {
 
 test('dsh interactive: pipeline works', async () => {
   const j = await startJsh();
-  await j.waitFor('dsh$ ');
+  await j.waitFor('Terbium DSH');
   await j.send('printf "b\\na\\nc\\n" | sort');
   // Wait long enough for output (accept \n or \r\n from PTY cooked mode).
   await new Promise((r) => setTimeout(r, 800));
-  await j.waitFor('dsh$ ');
+  await j.waitFor('Terbium DSH');
   const buf = j.stdoutBuf();
   // Sorted output should have 'a', 'b', 'c' in order somewhere.
   const aIdx = buf.indexOf('a');
@@ -130,7 +130,7 @@ test('dsh interactive: pipeline works', async () => {
 
 test('dsh interactive: reads DuskJS-seeded /etc/hostname', async () => {
   const j = await startJsh();
-  await j.waitFor('dsh$ ');
+  await j.waitFor('Terbium DSH');
   await j.send('cat /etc/hostname');
   // Give the command time to run, then check for prompt-then-prompt pattern.
   await new Promise((r) => setTimeout(r, 800));
@@ -150,7 +150,7 @@ test('dsh interactive: project node_modules bin tar runs before browser exclusio
       await fs.writeFile('/project/node_modules/.bin/tar', 'echo project-tar\n');
     },
   });
-  await j.waitFor('dsh$ ');
+  await j.waitFor('Terbium DSH');
   await j.send('tar');
   expect(await j.waitFor('project-tar')).toBe(true);
   expect(j.stdoutBuf()).not.toContain('command not available in browser environments');
@@ -166,7 +166,7 @@ test('dsh interactive: ancestor node_modules bin remains first after cd into a n
       await fs.writeFile('/home/dusk/node_modules/.bin/tar', 'echo ancestor-tar\n');
     },
   });
-  await j.waitFor('dsh$ ');
+  await j.waitFor('Terbium DSH');
   await j.send('cd /home/dusk/test3');
   await j.send('which tar');
   expect(await j.waitFor('/home/dusk/node_modules/.bin/tar')).toBe(true);
@@ -188,7 +188,7 @@ test('dsh interactive: DPM /usr/bin tar shim runs before browser exclusion', asy
       await fs.writeFile('/usr/bin/tar', 'echo dpm-tar\n');
     },
   });
-  await j.waitFor('dsh$ ');
+  await j.waitFor('Terbium DSH');
   await j.send('tar');
   expect(await j.waitFor('dpm-tar')).toBe(true);
   expect(j.stdoutBuf()).not.toContain('command not available in browser environments');
@@ -197,7 +197,7 @@ test('dsh interactive: DPM /usr/bin tar shim runs before browser exclusion', asy
 
 test('dsh interactive: absent tar emits the unsupported command message', async () => {
   const j = await startJsh({ path: '/usr/bin:/bin' });
-  await j.waitFor('dsh$ ');
+  await j.waitFor('Terbium DSH');
   await j.send('tar');
   expect(await j.waitFor('tar: not supported in DuskJS engine')).toBe(true);
   await j.cleanup();
@@ -212,7 +212,7 @@ test('dsh interactive: shell builtin cd remains ahead of a project bin shim', as
       await fs.writeFile('/project/node_modules/.bin/cd', 'echo shim-cd\n');
     },
   });
-  await j.waitFor('dsh$ ');
+  await j.waitFor('Terbium DSH');
   await j.send('cd /target');
   await j.send('pwd');
   expect(await j.waitFor('/target')).toBe(true);
@@ -222,7 +222,7 @@ test('dsh interactive: shell builtin cd remains ahead of a project bin shim', as
 
 test('dsh interactive: exit terminates the shell', async () => {
   const j = await startJsh();
-  await j.waitFor('dsh$ ');
+  await j.waitFor('Terbium DSH');
   await j.send('exit');
   const code = await Promise.race([
     j.sh.exit,
@@ -238,7 +238,7 @@ test('dsh interactive: exit terminates the shell', async () => {
 
 test('dsh interactive: node REPL enters and evaluates expressions', async () => {
   const j = await startJsh();
-  await j.waitFor('dsh$ ');
+  await j.waitFor('Terbium DSH');
   await j.send('node');
   const gotBanner = await j.waitFor('Welcome to DuskJS node REPL');
   expect(gotBanner).toBe(true);
@@ -247,7 +247,7 @@ test('dsh interactive: node REPL enters and evaluates expressions', async () => 
   const gotResult = await j.waitFor('4\n> ');
   expect(gotResult).toBe(true);
   await j.send('.exit');
-  // After .exit we should get another dsh$ prompt.
+  // After .exit we should get another Terbium DSH prompt.
   await new Promise((r) => setTimeout(r, 300));
   await j.send('echo back-in-dsh');
   const gotJsh = await j.waitFor('back-in-dsh');
@@ -257,7 +257,7 @@ test('dsh interactive: node REPL enters and evaluates expressions', async () => 
 
 test('dsh interactive: node REPL persists variables across lines', async () => {
   const j = await startJsh();
-  await j.waitFor('dsh$ ');
+  await j.waitFor('Terbium DSH');
   await j.send('node');
   await j.waitFor('> ');
   // Bare assignment (no var/let/const) persists via the with-scoped context.
@@ -274,7 +274,7 @@ test('dsh interactive: node REPL persists variables across lines', async () => {
 
 test('dsh interactive: node REPL pretty-prints objects and arrays', async () => {
   const j = await startJsh();
-  await j.waitFor('dsh$ ');
+  await j.waitFor('Terbium DSH');
   await j.send('node');
   await j.waitFor('> ');
   await j.send('[1, 2, 3].map(x => x * x)');
@@ -286,7 +286,7 @@ test('dsh interactive: node REPL pretty-prints objects and arrays', async () => 
 
 test('dsh interactive: node REPL .clear resets context', async () => {
   const j = await startJsh();
-  await j.waitFor('dsh$ ');
+  await j.waitFor('Terbium DSH');
   await j.send('node');
   await j.waitFor('> ');
   await j.send('y = 100');

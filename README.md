@@ -8,7 +8,7 @@ DuskJS runs native JavaScript inside Web Workers by default, with SpiderMonkey W
 
 - **Native worker engine** — JavaScript processes run in isolated Web Workers by default; SpiderMonkey WASI is opt-in with `runtime: 'spidermonkey-legacy'`
 - **Node.js core modules** — `node:http`, `node:net`, `node:fs`, `node:crypto`, `node:path`, `node:os`, `node:child_process`, `node:stream`, `node:events`, `node:buffer`, `node:url`, `node:querystring`, `node:zlib`, and more
-- **POSIX shell (dsh)** — built-in shell with `grep`, `sed`, `awk`, `jq`, `sort`, `uniq`, `find`, `head`, `tail`, `wc`, `cat`, `ls`, `mkdir`, `rm`, `cp`, `mv`, `chmod`, `env`, `echo`, `printf`, `test`, `xargs`, `tee`, `tr`, `cut`, `basename`, `dirname`, `date`, `sleep`, `true`, `false`, `yes`, pipes, redirects, variables, and control flow
+- **Terbium DSH (dsh)** — built-in shell with a Terbium MOTD, colored `username@hostname ~ cwd:` prompt, `grep`, `sed`, `awk`, `jq`, `sort`, `uniq`, `find`, `head`, `tail`, `wc`, `cat`, `ls`, `mkdir`, `rm`, `cp`, `mv`, `chmod`, `env`, `echo`, `printf`, `test`, `xargs`, `tee`, `tr`, `cut`, `basename`, `dirname`, `date`, `sleep`, `true`, `false`, `yes`, pipes, redirects, variables, and control flow
 - **Interactive Node REPL** — `/bin/node` with persistent context across evaluations
 - **SQLite extension** — install `@nightnetwork/dusk-sqlite`, then restart with its explicitly imported host extension
 - **Python** — via Pyodide, accessible from the shell (`python3`) with full stdlib
@@ -200,9 +200,9 @@ Manages the process tree, binary registry, and inter-process communication.
 | `initEnginePool` / `isPoolWarm` | Pre-compile SpiderMonkey WASI for the legacy runtime only |
 | `prewarmEngine` | Pre-compile the legacy SpiderMonkey WASM binary |
 
-## Shell Commands (dsh)
+## Shell Commands (Terbium DSH)
 
-`dsh` is the default shell, providing a POSIX-compatible environment with built-in commands:
+`dsh` is the default shell and canonical Terbium terminal shell. Interactive sessions show the Terbium DSH MOTD and a colored prompt in the form `username@hostname ~ cwd:`. It provides a POSIX-compatible environment with built-in commands:
 
 | Category | Commands |
 |----------|----------|

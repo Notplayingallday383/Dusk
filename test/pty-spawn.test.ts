@@ -53,6 +53,39 @@ test('createPty: ^C in cooked mode fires onSignal SIGINT and does not echo a byt
   expect(master.length).toBe(0);
 });
 
+test('createPty: cooked cursor editing handles split ANSI arrows and insertion', () => {
+  const slaveIn: Uint8Array[] = [];
+  const master: Uint8Array[] = [];
+  const pty = createPty(4, {}, { onSlaveStdin: (b) => slaveIn.push(b) });
+  pty.onMasterData((b) => master.push(b));
+  pty.masterWrite(bytes('ac'));
+  pty.masterWrite(new Uint8Array([0x1b]));
+  pty.masterWrite(bytes('[D'));
+  pty.masterWrite(bytes('b\r'));
+  expect(joinBytes(slaveIn)).toBe('abc\n');
+  expect(joinBytes(master)).toContain('acb');
+});
+
+test('createPty: cooked history callback replaces the current line', () => {
+  const slaveIn: Uint8Array[] = [];
+  const pty = createPty(5, {}, {
+    onSlaveStdin: (b) => slaveIn.push(b),
+    onHistory: (direction) => direction === 'previous' ? 'previous command' : '',
+  });
+  pty.masterWrite(bytes('draft'));
+  pty.masterWrite(bytes('\x1b[A'));
+  pty.masterWrite(bytes('\r'));
+  expect(joinBytes(slaveIn)).toBe('previous command\n');
+});
+
+test('createPty: history handler can be installed after creation', () => {
+  const slaveIn: Uint8Array[] = [];
+  const pty = createPty(6, {}, { onSlaveStdin: (b) => slaveIn.push(b) });
+  pty.setHistory((direction) => direction === 'previous' ? 'late command' : '');
+  pty.masterWrite(bytes('\x1b[A\r'));
+  expect(joinBytes(slaveIn)).toBe('late command\n');
+});
+
 test('spawn pty:true: child stdout flows to master with CR-LF translation', async () => {
   const pm = new ProcessManager(createMemoryBackend());
   pm.registerBinary('/bin/say', `process.stdout.write('out\\n'); process.exit(0)`);

@@ -460,6 +460,11 @@ export const installNodeProcess = (): ProcessSingleton => {
   (proc as unknown as { _title: string })._title = boot.title;
   proc.env = buildEnvProxy(boot.pid);
   (proc as unknown as { _cwd: string })._cwd = boot.cwd;
+  (proc as unknown as { pty: { setHistory: (entries: string[]) => void } }).pty = {
+    setHistory(entries: string[]): void {
+      try { __call('tty.setHistory', { pid: boot.pid, entries }); } catch { /* process may not own a PTY */ }
+    },
+  };
 
   g['process'] = proc;
 
