@@ -31,6 +31,10 @@ type ProcessGlobal = {
   stderr: { write: (d: string | Uint8Array) => unknown };
 };
 
+type ProcessIpc = {
+  send: (message: unknown) => { value?: unknown; error?: string };
+};
+
 type FsGlobal = {
   promises: {
     readFile: (path: string) => Promise<string>;
@@ -57,6 +61,9 @@ const getProc = (): ProcessGlobal | undefined =>
 
 const getFs = (): FsGlobal | undefined =>
   (globalThis as Record<string, unknown>)['__fs'] as FsGlobal | undefined;
+
+const getIpc = (): ProcessIpc | undefined =>
+  (globalThis as { ipc?: ProcessIpc }).ipc;
 
 const readTerbiumSettings = async (fs: FsGlobal | undefined, path: string): Promise<TerbiumSettings | null> => {
   if (!fs) return null;
@@ -190,8 +197,13 @@ const runRegisteredHostBinary = (script: string, proc: ProcessGlobal): { stdout:
   const match = /^(\/\S+|\S+)(?:\s+([\s\S]*))?$/.exec(script.trim());
   if (!match) return null;
   const command = match[1]!;
-  const name = command.startsWith('/') ? command : `/bin/${command}`;
-  const ipc = (globalThis as { ipc?: { send: (message: unknown) => { value?: unknown; error?: string } } }).ipc;
+  // Interactive shell builtins (especially `cd`) must run inside just-bash so
+  // their state changes are retained by runOnce. Only route explicit paths
+  // and host-backed package-manager commands through the process bridge.
+  const hostCommands = new Set(['dpm', 'npm', 'npx', 'pnpm', 'dpx', 'python', 'python3']);
+  const name = command.startsWith('/') ? command : hostCommands.has(command) ? `/bin/${command}` : '';
+  if (!name) return null;
+  const ipc = getIpc();
   if (!ipc) return null;
   const args = match[2] ? match[2].trim().split(/\s+/).filter(Boolean) : [];
   const response = ipc.send({
@@ -204,6 +216,29 @@ const runRegisteredHostBinary = (script: string, proc: ProcessGlobal): { stdout:
     const debug = (globalThis as { ipc?: { send: (message: unknown) => unknown } }).ipc;
     debug?.send({ f: 'dsh.hostBinaryAttempt', command: name, args });
   } catch { /* diagnostics only */ }
+  if (response.error || !response.value) return null;
+  const result = response.value as { stdout?: number[]; stderr?: number[]; status?: number };
+  const decode = (bytes?: number[]): string => bytes ? String.fromCharCode(...bytes) : '';
+  return { stdout: decode(result.stdout), stderr: decode(result.stderr), status: result.status ?? 0 };
+};
+
+const runBareRegisteredBinary = async (bash: Bash, script: string): Promise<{ stdout: string; stderr: string; status: number } | null> => {
+  const match = /^(\S+)(?:\s+([\s\S]*))?$/.exec(script.trim());
+  if (!match || match[1] === 'cd') return null;
+  const command = match[1]!;
+  const proc = getProc();
+  if (!proc) return null;
+  const ipc = getIpc();
+  if (!ipc) return null;
+  const registered = ipc.send({ f: 'process.hasHostBinary', command: `/bin/${command}` });
+  if (registered.error || registered.value !== true) return null;
+  const args = match[2] ? match[2].trim().split(/\s+/).filter(Boolean) : [];
+  const response = ipc.send({
+    f: 'process.spawnSync',
+    command: `/bin/${command}`,
+    args,
+    options: { cwd: dshCwdState ?? proc.cwd(), env: proc.env ?? {} },
+  });
   if (response.error || !response.value) return null;
   const result = response.value as { stdout?: number[]; stderr?: number[]; status?: number };
   const decode = (bytes?: number[]): string => bytes ? String.fromCharCode(...bytes) : '';
@@ -523,7 +558,14 @@ const runInteractive = async (bash: Bash): Promise<number> => {
         if (hostResult.stderr) stderr.write(hostResult.stderr);
         exitCode = hostResult.status;
       } else {
-        exitCode = await runOnce(bash, script, '');
+        const bareResult = await runBareRegisteredBinary(bash, script);
+        if (bareResult) {
+          if (bareResult.stdout) stdout.write(bareResult.stdout);
+          if (bareResult.stderr) stderr.write(bareResult.stderr);
+          exitCode = bareResult.status;
+        } else {
+          exitCode = await runOnce(bash, script, '');
+        }
       }
     } catch (e) {
       stderr.write('dsh: ' + String(e) + '\n');

@@ -1585,6 +1585,9 @@ export class ProcessManager {
           }
         })();
       },
+      'process.hasHostBinary': (m, send) => {
+        send({ value: this.hostBinaries.has(m['command'] as string) });
+      },
       'process.stdinWrite': (m, send) => {
         const child = this.processes.get(m['pid'] as number);
         if (!child || (callerPid !== undefined && child.ppid !== callerPid)) {
