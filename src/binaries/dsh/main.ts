@@ -200,7 +200,7 @@ const runRegisteredHostBinary = (script: string, proc: ProcessGlobal): { stdout:
   // Interactive shell builtins (especially `cd`) must run inside just-bash so
   // their state changes are retained by runOnce. Only route explicit paths
   // and host-backed package-manager commands through the process bridge.
-  const hostCommands = new Set(['dpm', 'npm', 'npx', 'pnpm', 'dpx', 'python', 'python3']);
+  const hostCommands = new Set(['dpm', 'npm', 'npx', 'pnpm', 'dpx', 'python', 'python3', 'node']);
   const name = command.startsWith('/') ? command : hostCommands.has(command) ? `/bin/${command}` : '';
   if (!name) return null;
   const ipc = getIpc();

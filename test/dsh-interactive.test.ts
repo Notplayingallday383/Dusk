@@ -149,7 +149,18 @@ test('dsh interactive: project node_modules bin tar runs before browser exclusio
       await fs.mkdir('/project/node_modules/.bin', { recursive: true });
       await fs.writeFile('/project/node_modules/.bin/tar', 'echo project-tar\n');
     },
-  });
+});
+
+test('dsh interactive: node command starts the Node runner instead of js-exec', async () => {
+  const j = await startJsh();
+  try {
+    await j.send('node --version');
+    expect(await j.waitFor('v20.0.0')).toBe(true);
+    expect(j.stdoutBuf()).not.toContain('js-exec - Evaluate JavaScript');
+  } finally {
+    await j.cleanup();
+  }
+}, 60_000);
   await j.waitFor('Terbium DSH');
   await j.send('tar');
   expect(await j.waitFor('project-tar')).toBe(true);

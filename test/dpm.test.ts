@@ -716,6 +716,17 @@ test('npm install writes executable package source, nested dependencies, package
   const binResult = await repl.processManager.spawnSync('/bin/dsh', ['-c', './node_modules/.bin/fixture'], { cwd: '/project' });
   expect(binResult.status, decode(binResult.stderr)).toBe(0);
   expect(decode(binResult.stdout)).toBe('fixture-bin\n');
+
+  const relativeTargetShim = '/project/node_modules/.bin/relative-target';
+  const absoluteTargetShim = '/project/node_modules/.bin/absolute-target';
+  await fs.writeFile(absoluteTargetShim, '#!/usr/bin/env node\nglobalThis.__duskBinTarget = "/project/node_modules/fixture-package/bin/fixture.js";\n');
+  await fs.writeFile(relativeTargetShim, '#!/usr/bin/env node\nglobalThis.__duskBinTarget = "../fixture-package/bin/fixture.js";\n');
+  const relativeTargetResult = await repl.processManager.spawnSync('/bin/dsh', ['-c', './node_modules/.bin/relative-target'], { cwd: '/project' });
+  expect(relativeTargetResult.status, decode(relativeTargetResult.stderr)).toBe(0);
+  expect(decode(relativeTargetResult.stdout)).toBe('fixture-bin\n');
+  const absoluteTargetResult = await repl.processManager.spawnSync('/bin/dsh', ['-c', './node_modules/.bin/absolute-target'], { cwd: '/project' });
+  expect(absoluteTargetResult.status, decode(absoluteTargetResult.stderr)).toBe(0);
+  expect(decode(absoluteTargetResult.stdout)).toBe('fixture-bin\n');
   const preferredBin = await repl.processManager.spawnSync('/bin/dsh', ['-c', 'fixture'], { cwd: '/project' });
   expect(preferredBin.status, decode(preferredBin.stderr)).toBe(0);
   expect(decode(preferredBin.stdout)).toBe('fixture-bin\n');
@@ -727,6 +738,31 @@ test('npm install writes executable package source, nested dependencies, package
   });
   await repl.engine.terminate();
 }, 60_000);
+
+test('DPM .bin shim resolves an absolute package target under the user home and runs Node ESM bin target', async () => {
+  const repl = await bootRepl(() => {}, { fs: 'memory', skipPidZero: true });
+  const fs = (repl.processManager as unknown as { fs: FSBackend }).fs;
+  await fs.mkdir('/home/Guest/project/node_modules/.bin', { recursive: true });
+  await fs.mkdir('/home/Guest/project/node_modules/clang/node_modules/@yowasp/clang', { recursive: true });
+  await fs.mkdir('/home/Guest/project/node_modules/clang/node_modules/@yowasp/clang/gen', { recursive: true });
+  await fs.writeFile('/home/Guest/project/node_modules/.bin/clang', '#!/usr/bin/env node\nglobalThis.__duskBinTarget = "/project/node_modules/clang/dist/bin-cli.js";\n');
+  await fs.writeFile('/home/Guest/project/node_modules/clang/package.json', JSON.stringify({ name: 'clang', type: 'commonjs' }));
+  await fs.writeFile('/home/Guest/project/node_modules/clang/node_modules/@yowasp/clang/package.json', '{"name":"@yowasp/clang","version":"fixture"}');
+  await fs.writeFile('/home/Guest/project/node_modules/clang/node_modules/@yowasp/clang/gen/bundle.js', 'export const ok = true;');
+  await fs.writeFile('/home/Guest/project/node_modules/clang/dist/bin-cli.js', `
+globalThis.process.stdout.write('resolved=' + globalThis.process.argv[1] + '\\n');
+`);
+
+  const result = await repl.processManager.spawnSync('/bin/dsh', ['-c', 'clang'], {
+    cwd: '/home/Guest/project',
+    env: { HOME: '/home/Guest', PATH: '/bin' },
+  });
+
+  expect(result.status, decode(result.stderr)).toBe(0);
+  expect(decode(result.stdout)).toContain('/home/Guest/./project/node_modules/clang/dist/bin-cli.js');
+  await repl.engine.terminate();
+}, 60_000);
+
 
 test('/bin/dpm preserves existing lock entries on successive installs', async () => {
   const repl = await bootRepl(() => {}, { fs: 'memory', skipPidZero: true, net: { loadLibcurl: async () => stubLibcurl([]) as never, proxyUrl: 'wss://stub/ws/' } });
