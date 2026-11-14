@@ -71,6 +71,36 @@ test('dsh interactive: prompt appears on boot', async () => {
   await j.cleanup();
 }, 60_000);
 
+test('dsh interactive: an empty nonblocking stdin read is not EOF', async () => {
+  const j = await startJsh();
+  expect(await j.waitFor("Type 'help' for a list of commands.")).toBe(true);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  expect(await Promise.race([
+    j.sh.exit.then(() => false),
+    new Promise<boolean>((resolve) => setTimeout(() => resolve(true), 100)),
+  ])).toBe(true);
+  await j.send('echo still-alive');
+  expect(await j.waitFor('still-alive')).toBe(true);
+  await j.cleanup();
+}, 60_000);
+
+test('dsh interactive: registered host binaries are available as commands', async () => {
+  const out: string[] = [];
+  const repl = await bootRepl((text) => out.push(text), { fs: 'memory' });
+  repl.processManager.registerHostBinary('/bin/sysfetch', () => ({ stdout: 'host-binary-ok\n', status: 0 }));
+  const sh = await repl.processManager.spawn('/bin/dsh', [], { cwd: '/', env: { PATH: '/bin' }, pty: true });
+  let output = '';
+  void pump(sh.stdout, (text) => { output += text; });
+  void pump(sh.stderr, (text) => { output += text; });
+  await sh.stdin.write(new TextEncoder().encode('sysfetch\n'));
+  const deadline = Date.now() + 5000;
+  while (!output.includes('host-binary-ok') && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(output).toContain('host-binary-ok');
+  await sh.stdin.close();
+  await Promise.race([sh.exit, new Promise((resolve) => setTimeout(resolve, 1500))]);
+  repl.engine.terminate();
+}, 60_000);
+
 test('dsh interactive: echo hello via stdin', async () => {
   const j = await startJsh();
   await j.waitFor('dsh$ ');

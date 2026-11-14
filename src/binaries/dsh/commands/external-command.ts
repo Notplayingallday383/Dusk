@@ -35,6 +35,10 @@ const environment = (ctx: CommandContext): Record<string, string> => {
 const toBytes = (value: unknown): Uint8Array => {
   if (value instanceof Uint8Array) return value;
   if (Array.isArray(value)) return Uint8Array.from(value as number[]);
+  if (value && typeof value === 'object') {
+    const values = Object.values(value as Record<string, unknown>);
+    if (values.every((item) => typeof item === 'number')) return Uint8Array.from(values as number[]);
+  }
   return new Uint8Array(0);
 };
 
@@ -71,7 +75,13 @@ const runBuffered = (binary: string, args: string[], ctx: CommandContext): ExecR
   const stdin = latin1FromBytes(ctx.stdin);
   const options: Record<string, unknown> = { cwd: ctx.cwd, env: environment(ctx) };
   if (stdin.length > 0) options['stdin'] = stdinBytes(ctx);
-  const reply = ipc.send({ f: 'process.spawnSync', command: binary, args, options });
+  let reply: ReturnType<Ipc['send']>;
+  try {
+    reply = ipc.send({ f: 'process.spawnSync', command: binary, args, options });
+  } catch (error) {
+    const detail = error instanceof Error ? `${error.stack ?? error.message}` : String(error);
+    return { stdout: '', stderr: `${binary}: ${detail}\n`, exitCode: 127 };
+  }
   if (reply.error) return { stdout: '', stderr: `${binary}: ${reply.error}\n`, exitCode: 127 };
   const value = reply.value as { stdout?: unknown; stderr?: unknown; status?: number } | undefined;
   return {
@@ -86,7 +96,6 @@ export const externalCommand = (name: string, binary = `/bin/${name}`): Command 
   name,
   trusted: true,
   async execute(args, ctx) {
-    if (ctx.terminal && spawnAsync) return runAttached(binary, args, ctx);
     return runBuffered(binary, args, ctx);
   },
 });

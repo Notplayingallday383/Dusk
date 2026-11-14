@@ -40,7 +40,7 @@ const shell = async (options: { home?: string } = {}) => {
       await Promise.race([sh.exit, new Promise((r) => setTimeout(r, 1500))]);
       sh.kill();
     };
-    await waitFor('dsh$ ');
+    await waitFor(/~ \/: /);
     return { sh, mark, output, waitFor, type, stop, pid: sh.pid };
   };
   return { repl, start };
@@ -143,7 +143,7 @@ test('line editor recalls history, edits in place and persists history to HOME',
   } finally {
     await first.stop();
   }
-  const saved = await fs.readFile('/home/user/.dsh_history');
+  const saved = await fs.readFile('/home/user/.bash_history');
   expect(saved.split('\n').filter(Boolean)).toEqual(['echo first-entry', 'echo -second', 'echo X']);
 
   const second = await start();

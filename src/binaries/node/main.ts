@@ -138,9 +138,22 @@ const runScript = async (path: string): Promise<unknown> => {
   const binTarget = (globalThis as Record<string, unknown>)['__duskBinTarget'];
   if (typeof binTarget === 'string') {
     delete (globalThis as Record<string, unknown>)['__duskBinTarget'];
-    const proc = (globalThis as Record<string, unknown>)['process'] as { argv: string[] } | undefined;
-    if (proc) proc.argv[1] = binTarget;
-    return runScript(binTarget);
+    const proc = (globalThis as Record<string, unknown>)['process'] as { argv: string[]; env?: Record<string, string>; cwd?: () => string } | undefined;
+    const normalizedTarget = binTarget.replace(/\\/g, '/');
+    const home = String(proc?.env?.HOME ?? '');
+    const cwd = String(proc?.cwd?.() ?? '/');
+    const relativeTarget = normalizedTarget.startsWith('/') ? `.${normalizedTarget}` : normalizedTarget;
+    const shimDirectory = path.split('/').slice(0, -1).join('/') || '/';
+    const homeTarget = home ? `${home.replace(/\/$/, '')}/${relativeTarget}` : '';
+    const candidates = [
+      ...(homeTarget ? [homeTarget] : []),
+      `${cwd.replace(/\/$/, '')}/${relativeTarget}`,
+      `${shimDirectory}/${relativeTarget}`,
+      normalizedTarget,
+    ];
+    const resolvedTarget = candidates.find((candidate) => fs.exists(candidate)) ?? normalizedTarget;
+    if (proc) proc.argv[1] = resolvedTarget;
+    return runScript(resolvedTarget);
   }
   return module.exports;
 };

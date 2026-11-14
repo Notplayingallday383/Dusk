@@ -55,11 +55,56 @@ type FsGlobal = {
   stat: (path: string) => { isFile: boolean; isDirectory: boolean; size?: number };
 };
 
+type TerbiumSettings = {
+  version?: string;
+  accent?: string;
+  'accent-color'?: string;
+  accentColor?: string;
+  theme?: string;
+  'host-name'?: string;
+};
+
 const getProc = (): ProcessGlobal | undefined =>
   (globalThis as Record<string, unknown>)['process'] as ProcessGlobal | undefined;
 
 const getFs = (): FsGlobal | undefined =>
   (globalThis as Record<string, unknown>)['__fs'] as FsGlobal | undefined;
+
+const readTerbiumSettings = (fs: FsGlobal | undefined, path: string): TerbiumSettings | null => {
+  if (!fs) return null;
+  try {
+    const value: unknown = JSON.parse(fs.readFile(path));
+    return value && typeof value === 'object' ? value as TerbiumSettings : null;
+  } catch {
+    return null;
+  }
+};
+
+const readFirstSettings = (fs: FsGlobal | undefined, paths: string[]): TerbiumSettings | null => {
+  for (const path of paths) {
+    const settings = readTerbiumSettings(fs, path);
+    if (settings) return settings;
+  }
+  return null;
+};
+
+const normalizeAccent = (accent: string | undefined): string | null => {
+  if (!accent) return null;
+  const value = accent.trim();
+  if (/^#[0-9a-f]{6}$/i.test(value)) return value;
+  if (/^#[0-9a-f]{3}$/i.test(value)) return '#' + value.slice(1).split('').map((part) => part + part).join('');
+  return null;
+};
+
+const ansiColor = (hex: string): string => {
+  const value = Number.parseInt(hex.slice(1), 16);
+  return `\x1b[38;2;${(value >> 16) & 255};${(value >> 8) & 255};${value & 255}m`;
+};
+
+const historyPath = (proc: ProcessGlobal): string => {
+  const home = proc.env.HOME || `/home/${proc.env.USER || 'terbium'}`;
+  return `${home.replace(/\/$/, '')}/.bash_history`;
+};
 
 interface StdinRead {
   bytes: Uint8Array | null;
@@ -76,6 +121,10 @@ const readStdinChunk = (wait: boolean): StdinRead => {
     const v = r.value;
     if (v instanceof Uint8Array) return { bytes: v };
     if (Array.isArray(v)) return { bytes: Uint8Array.from(v as number[]) };
+    if (v && typeof v === 'object') {
+      const values = Object.values(v as Record<string, unknown>);
+      if (values.every((value) => typeof value === 'number')) return { bytes: Uint8Array.from(values as number[]) };
+    }
     return { bytes: null };
   } catch { return { bytes: null }; }
 };
@@ -420,13 +469,17 @@ const expandHistory = (line: string, history: History): { line: string; error?: 
   return { line: out };
 };
 
-const createHistory = (fs: FsGlobal | undefined, home: string | undefined): History => {
-  const file = home ? `${home === '/' ? '' : home}/.dsh_history` : undefined;
+const createHistory = (fs: FsGlobal | undefined, proc: ProcessGlobal): History => {
+  const file = historyPath(proc);
   return new History(file && fs ? {
     load: () => {
       try { return fs.exists(file) ? fs.readFile(file) : undefined; } catch { return undefined; }
     },
-    save: (text) => fs.writeFile(file, text),
+    save: (text) => {
+      const directory = file.slice(0, file.lastIndexOf('/')) || '/';
+      try { if (!fs.exists(directory)) fs.mkdir(directory, true); } catch { /* best effort */ }
+      fs.writeFile(file, text);
+    },
   } : undefined);
 };
 
@@ -490,10 +543,47 @@ const runInteractive = async (bash: Bash, jobs: JobManager, control: JobControl,
   };
 
   const fsGlobal = getFs();
+  const env = proc.env ?? {};
+  const user = env.USER || env.LOGNAME || 'terbium';
+  const userSettings = readFirstSettings(fsGlobal, [
+    `/home/${user}/settings.json`,
+    `/apps/user/${user}/settings.json`,
+  ]);
+  const systemSettings = readFirstSettings(fsGlobal, [
+    '/system/etc/terbium/settings.json',
+    '/etc/terbium/settings.json',
+  ]);
+  const hostname = systemSettings?.['host-name'] || env.HOSTNAME || 'duskjs';
+  const version = systemSettings?.version || env.TERBIUM_VERSION || 'unknown';
+  const accent = normalizeAccent(
+    env.TERBIUM_ACCENT || userSettings?.accent || userSettings?.['accent-color'] || userSettings?.accentColor ||
+    systemSettings?.accent || systemSettings?.['accent-color'] || systemSettings?.accentColor,
+  );
+  const reset = '\x1b[0m';
+  const white = '\x1b[97m';
+  const prompt = (): string => {
+    const cwd = dshCwdState ?? proc.cwd();
+    const identity = accent ? `${ansiColor(accent)}${user}@${hostname}${reset}` : `${user}@${hostname}`;
+    return `${identity} ${white}~ ${cwd}: ${reset}`;
+  };
+  let current: AbortController | undefined;
+  let interrupted = false;
   const winSize = (): number[] => ttyQuery<number[]>({ f: 'tty.getWinSize' }, [80, 24]);
   const keys = new KeyReader(async (timeoutMs) => {
     const chunk = await pollChunk(timeoutMs);
-    return chunk === null || chunk === undefined ? chunk : decoder.decode(chunk, { stream: true });
+    if (chunk === null || chunk === undefined) return chunk;
+    let decoded = decoder.decode(chunk, { stream: true });
+      if (decoded.includes('\x03')) {
+        for (const char of decoded) {
+          if (char !== '\x03') continue;
+          if (!jobs.interruptForeground() && current) {
+            interrupted = true;
+            current.abort();
+          }
+          ttyQuery({ f: 'proc.foregroundCommand', command: undefined }, true);
+        }
+      }
+    return decoded;
   });
   const terminal: TerminalAccess | undefined = isTty ? {
     columns: () => winSize()[0] ?? 80,
@@ -523,9 +613,6 @@ const runInteractive = async (bash: Bash, jobs: JobManager, control: JobControl,
     }),
     keys,
   ) : undefined;
-
-  let current: AbortController | undefined;
-  let interrupted = false;
   proc.on?.('SIGINT', () => {
     if (jobs.forwardSignal('SIGINT')) return;
     if (current) {
@@ -538,6 +625,8 @@ const runInteractive = async (bash: Bash, jobs: JobManager, control: JobControl,
 
   let exitCode = 0;
   let warnedStopped = false;
+  stdout.write(`${white}TerbiumOS [Version: ${version}]${reset}\r\n`);
+  stdout.write(`${white}Type 'help' for a list of commands.${reset}\r\n`);
   while (true) {
     const notices = jobs.notifications();
     if (notices) stderr.write(notices);
@@ -545,12 +634,12 @@ const runInteractive = async (bash: Bash, jobs: JobManager, control: JobControl,
     if (editor) {
       setRaw(true);
       try {
-        line = await editor.readLine('dsh$ ');
+        line = await editor.readLine(prompt());
       } finally {
         setRaw(false);
       }
     } else {
-      stdout.write('dsh$ ');
+      stdout.write(prompt());
       line = await readLine();
     }
     if (line === null) break;
@@ -582,6 +671,7 @@ const runInteractive = async (bash: Bash, jobs: JobManager, control: JobControl,
     }
     current = new AbortController();
     interrupted = false;
+    ttyQuery({ f: 'proc.foregroundCommand', command: script, exitOnInterrupt: true }, true);
     try {
       const code = await runOnce(bash, script, false, control, [], 'dsh', { signal: current.signal, lastExitCode: exitCode, ...(terminal ? { terminal } : {}) });
       exitCode = interrupted ? 130 : code;
@@ -591,6 +681,7 @@ const runInteractive = async (bash: Bash, jobs: JobManager, control: JobControl,
       exitCode = 2;
     } finally {
       current = undefined;
+      ttyQuery({ f: 'proc.foregroundCommand', command: undefined }, true);
     }
   }
   return exitCode;
@@ -635,7 +726,7 @@ export const main = async (): Promise<number> => {
   }
 
   if (showHelp) {
-    proc.stdout.write('dsh — Dusk SHell (powered by just-bash)\n');
+    proc.stdout.write('Terbium DSH — Terbium Shell (powered by just-bash)\n');
     proc.stdout.write('Usage: dsh [-c script] [script-file] [args...]\n');
     proc.stdout.write('Options:\n');
     proc.stdout.write('  -c script     Run inline script and exit\n');
@@ -647,7 +738,9 @@ export const main = async (): Promise<number> => {
   }
 
   if (showVersion) {
-    proc.stdout.write('dsh (Dusk SHell / just-bash 3.0.2)\n');
+    const settings = readFirstSettings(getFs(), ['/system/etc/terbium/settings.json', '/etc/terbium/settings.json']);
+    const version = settings?.version || proc.env.TERBIUM_VERSION || 'unknown';
+    proc.stdout.write(`TerbiumOS [Version: ${version}]\n`);
     if (proc.exit) proc.exit(0);
     return 0;
   }
@@ -661,7 +754,7 @@ export const main = async (): Promise<number> => {
   }
   const jbFs = new TfsFs();
 
-  const history = createHistory(fs, proc.env?.['HOME']);
+  const history = createHistory(fs, proc);
   const interactive = scriptInline === null && scriptFile === null;
   const jobs = new JobManager({
     stdout: (data) => { proc.stdout.write(data); },
@@ -678,6 +771,18 @@ export const main = async (): Promise<number> => {
     wait: (waitArgs) => jobs.wait(waitArgs),
     builtin: (name, builtinArgs) => (name === 'history' ? Promise.resolve(historyBuiltin(history, builtinArgs)) : jobs.builtin(name, builtinArgs)),
   };
+
+  const ipc = getIpc();
+  const hostBinaryNames = (() => {
+    try {
+      const value = ipc?.send({ f: 'process.listHostBinaries' }).value;
+      return Array.isArray(value)
+        ? value.map(String).filter((name) => name.startsWith('/bin/')).map((name) => name.slice('/bin/'.length))
+        : [];
+    } catch {
+      return [];
+    }
+  })();
 
   const bash = new Bash({
     fs: jbFs,
@@ -709,7 +814,7 @@ export const main = async (): Promise<number> => {
       viCommand,
       vimCommand,
       externalCommand('tsx'),
-      externalCommand('git'),
+      ...hostBinaryNames.map((name) => externalCommand(name)),
     ],
   });
 

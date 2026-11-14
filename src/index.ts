@@ -26,7 +26,7 @@ export { createEngine } from './host/engine-instance';
 export { createEngineFactory, createNativeEngine, createSpiderMonkeyLegacyEngine } from './host/engine-instance';
 export type { DuskRuntime, EngineFactory } from './host/engine-instance';
 export { ProcessManager } from './host/process-manager';
-export type { DuskRelayCapability, MoonbeamAttachableRelay, MoonbeamAttachmentMetadata, RelayListener, RelaySocket, SshAdapter, SshAdapterContext, SshHostKeyVerification, SshOptions, SshWasmSource, StreamingHostBinary, StreamingHostBinaryContext, StreamingHostProcess } from './host/process-manager';
+export type { DuskRelayCapability, HostBinary, HostBinaryContext, HostBinaryResult, MoonbeamAttachableRelay, MoonbeamAttachmentMetadata, ProcessManagerDebugEvent, RelayListener, RelaySocket, SshAdapter, SshAdapterContext, SshHostKeyVerification, SshOptions, SshWasmSource, StreamingHostBinary, StreamingHostBinaryContext, StreamingHostProcess } from './host/process-manager';
 export { startRepl } from './repl/repl';
 export { createMemoryBackend, createTfsBackend } from './host/fs-backend';
 export type { FSBackend } from './host/fs-backend';
@@ -100,6 +100,8 @@ export interface BootReplOptions {
   ssh?: SshOptions;
   /** Explicit host extensions activated from packages already installed by DPM. */
   extensions?: readonly DuskExtensionHost[];
+  /** Optional diagnostic sink for process and PTY lifecycle tracing. */
+  debug?: (event: import('./host/process-manager').ProcessManagerDebugEvent) => void;
   /** Project whose DPM lockfile authorizes the requested extensions. */
   extensionCwd?: string;
   limits?: ProcessLimits;
@@ -188,6 +190,7 @@ export const bootRepl = async (
     ...(net ? { dpmFetch: net.fetch, dpmFetchBytes: net.fetchBytes } : {}),
     ...(options?.nativePackageReplacements ? { nativePackageReplacements: options.nativePackageReplacements } : {}),
     ...(options?.ssh ? { ssh: options.ssh } : {}),
+    ...(options?.debug ? { debug: options.debug } : {}),
     ...(options?.net?.dns ? { dns: options.net.dns } : {}),
     ...(networkPolicy ? { networkPolicy } : {}),
     ...(options?.limits ? { limits: options.limits } : {}),

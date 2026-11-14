@@ -190,6 +190,17 @@ export interface ProcessManagerOptions {
   /** Enables a host-supplied SSH bridge over the configured MoonBeam relay. */
   ssh?: SshOptions;
   dns?: DnsResolver;
+  /** Optional diagnostic sink for process and PTY lifecycle tracing. */
+  debug?: (event: ProcessManagerDebugEvent) => void;
+}
+
+export interface ProcessManagerDebugEvent {
+  event: string;
+  pid?: number;
+  cmd?: string;
+  args?: string[];
+  pty?: boolean;
+  detail?: Record<string, unknown>;
 }
 
 export type { DpmWasmCommand } from './dpm-wasm';
@@ -371,6 +382,7 @@ export class ProcessManager {
   private readonly dnsFuncs: FuncTable;
   private readonly limits: ProcessLimits;
   private readonly networkPolicy: NetworkPolicy | undefined;
+  private readonly debug: ProcessManagerOptions['debug'];
   private pendingSpawns = 0;
   private disposed = false;
   private eventListeners = new Map<keyof ProcessManagerEventMap, Set<(payload: never) => void>>();
@@ -520,6 +532,7 @@ export class ProcessManager {
     this.dpmFetchBytes = options.dpmFetchBytes;
     this.limits = options.limits ?? {};
     this.networkPolicy = options.networkPolicy;
+    this.debug = options.debug;
     this.dnsFuncs = createDnsFuncs({
       ...(options.dns ? { resolver: options.dns } : {}),
       isLocalHost: (hostname) => this.socketRegistry.hasHost(hostname),
@@ -556,8 +569,6 @@ export class ProcessManager {
       (await import('../binaries/node/binary-entry.ts?worldsrc')).default);
     this.registerLazyBinary('/bin/tsx', async () =>
       (await import('../binaries/tsx/binary-entry.ts?worldsrc')).default);
-    this.registerLazyBinary('/bin/git', async () =>
-      (await import('../binaries/git/binary-entry.ts?worldsrc')).default);
     // Lazy: python3, python alias, dpm/dpx/npm/npx/pnpm.
     // These get their source fetched from a code-split chunk on first spawn.
     const loadPython = async (): Promise<string> =>
@@ -732,10 +743,16 @@ export class ProcessManager {
 
   registerHostBinary(name: string, binary: HostBinary): void {
     this.hostBinaries.set(name, binary);
+    this.trace('host-register', { cmd: name });
   }
 
   registerStreamingHostBinary(name: string, binary: StreamingHostBinary): void {
     this.streamingHostBinaries.set(name, binary);
+    this.trace('streaming-host-register', { cmd: name });
+  }
+
+  private trace(event: string, data: Omit<ProcessManagerDebugEvent, 'event'> = {}): void {
+    try { this.debug?.({ event, ...data }); } catch { /* diagnostics must not affect execution */ }
   }
 
   registerAlias(name: string, target: string, args: string[] = []): void {
@@ -808,6 +825,10 @@ export class ProcessManager {
 
   hasBinary(name: string): boolean {
     return this.binaries.has(name) || this.lazyLoaders.has(name) || this.hostBinaries.has(name) || this.streamingHostBinaries.has(name) || this.aliases.has(name);
+  }
+
+  hasHostBinary(name: string): boolean {
+    return this.hostBinaries.has(name);
   }
 
   getBinarySource(name: string): string | undefined {
@@ -1013,6 +1034,11 @@ export class ProcessManager {
     this.assertCanSpawn();
     this.pendingSpawns++;
     try {
+      ({ cmd, args } = this.resolveAlias(cmd, args));
+      const hostBinary = this.hostBinaries.get(cmd);
+      const streamingHostBinary = this.streamingHostBinaries.get(cmd);
+      if (!hostBinary && !streamingHostBinary) ({ cmd, args } = this.maybeElideJshWrapper(cmd, args));
+      this.trace('spawn', { cmd, args, pty: !!options.pty, detail: { cwd: options.cwd ?? '/' } });
       return await this.spawnProcess(cmd, args, options);
     } finally {
       this.pendingSpawns--;
@@ -1021,6 +1047,7 @@ export class ProcessManager {
 
   private async spawnProcess(cmd: string, args: string[], options: SpawnOptions): Promise<DuskProcessHandle> {
     ({ cmd, args } = this.resolveAlias(cmd, args));
+    this.trace('spawn-process', { cmd, args, pty: !!options.pty });
     // Fold JSH-wrapper spawns into a direct dsh -c invocation before we
     // allocate a pid or a worker. See maybeElideJshWrapper for rationale.
     ({ cmd, args } = this.maybeElideJshWrapper(cmd, args));
@@ -1244,6 +1271,8 @@ export class ProcessManager {
     let stdinClosed = false;
     if (stdinBytes) stdinBuffer.push(stdinBytes);
     const stdinWaiters: Array<(signal?: string) => void> = [];
+    let currentCommand: string | undefined;
+    let exitOnInterrupt = false;
     const wakeStdinReaders = (signal?: string): void => {
       for (const wake of stdinWaiters.splice(0)) wake(signal);
     };
@@ -1267,7 +1296,14 @@ export class ProcessManager {
           if (stdinClosed) return;
           pushStdin(chunk);
         },
-        onSignal: (sig) => { this._deliverSignal(-(this.processes.get(pid)?.pgid ?? pid), sig); },
+        onSignal: (sig) => {
+          const foreground = currentCommand !== undefined;
+          this._deliverSignal(-(this.processes.get(pid)?.pgid ?? pid), sig);
+          if (sig === 'SIGINT' && foreground) {
+            if (exitOnInterrupt) dispatchHolder.dispatch?.('process.exit(130);');
+            else for (const wake of stdinWaiters.splice(0)) wake(sig);
+          }
+        },
         onSigwinch: (cols, rows) => { this._deliverSignalWithPayload(pid, 'SIGWINCH', { cols, rows }); },
       });
       // Note on echo: the discipline emits typed characters back through the
@@ -1332,6 +1368,11 @@ export class ProcessManager {
         };
         if (m['wait'] === true && stdinBuffer.length === 0 && !stdinClosed) stdinWaiters.push(reply);
         else reply();
+      },
+      'proc.foregroundCommand': (m, send) => {
+        currentCommand = m['command'] === undefined ? undefined : String(m['command']);
+        exitOnInterrupt = m['exitOnInterrupt'] === true;
+        send({ value: true });
       },
     };
 
@@ -1412,6 +1453,9 @@ export class ProcessManager {
     this.assertCanSpawn();
     this.pendingSpawns++;
     try {
+      ({ cmd, args } = this.resolveAlias(cmd, args));
+      if (!this.hostBinaries.has(cmd)) ({ cmd, args } = this.maybeElideJshWrapper(cmd, args));
+      this.trace('spawnSync', { cmd, args, detail: { cwd: options.cwd ?? '/' } });
       return await this.spawnSyncProcess(cmd, args, options);
     } finally {
       this.pendingSpawns--;
@@ -1420,8 +1464,8 @@ export class ProcessManager {
 
   private async spawnSyncProcess(cmd: string, args: string[], options: SpawnOptions): Promise<SpawnSyncResult> {
     ({ cmd, args } = this.resolveAlias(cmd, args));
-    ({ cmd, args } = this.maybeElideJshWrapper(cmd, args));
     const hostBinary = this.hostBinaries.get(cmd);
+    if (!hostBinary) ({ cmd, args } = this.maybeElideJshWrapper(cmd, args));
     if (hostBinary) {
       const context: HostBinaryContext = {
         args,
@@ -1669,7 +1713,7 @@ export class ProcessManager {
               (m['args'] as string[]) ?? [],
               opts,
             );
-            send({ value: { stdout: r.stdout, stderr: r.stderr, status: r.status } });
+            send({ value: { stdout: Array.from(r.stdout), stderr: Array.from(r.stderr), status: r.status } });
             // Let the SAB caller consume its result before a child-exit
             // dispatch can start a secondary evaluation in that same engine.
             if (emitChildExit) setTimeout(emitChildExit, 0);
@@ -1688,6 +1732,20 @@ export class ProcessManager {
           return;
         }
         void child.handle.stdin.write(data instanceof Uint8Array ? data : Uint8Array.from(data as number[])).then(() => send({ value: true }), (error) => send({ error: formatErr(error) }));
+      },
+      'dsh.hostBinaryAttempt': (m, send) => {
+        this.trace('dsh-host-binary-attempt', {
+          ...(callerPid === undefined ? {} : { pid: callerPid }),
+          cmd: m['command'] as string,
+          args: (m['args'] as string[]) ?? [],
+        });
+        send({ value: true });
+      },
+      'process.hasHostBinary': (m, send) => {
+        send({ value: this.hostBinaries.has(m['command'] as string) });
+      },
+      'process.listHostBinaries': (_m, send) => {
+        send({ value: [...this.hostBinaries.keys()] });
       },
       'process.stdinClose': (m, send) => {
         const child = this.processes.get(m['pid'] as number);
@@ -1802,9 +1860,22 @@ export class ProcessManager {
           err(send, e);
         }
       },
+      'tty.setHistory': (m, send) => {
+        const pid = (m['pid'] as number | undefined) ?? forPid ?? 0;
+        const entries = m['entries'] as string[] | undefined;
+        const pty = this.ptyManager.get(pid);
+        if (pty && Array.isArray(entries)) {
+          let index = entries.length;
+          pty.setHistory((direction) => {
+            index = direction === 'previous' ? Math.max(0, index - 1) : Math.min(entries.length, index + 1);
+            return index < entries.length ? entries[index] : undefined;
+          });
+        }
+        ok(send, true);
+      },
       'process.signal.listen': (m, send) => {
         const signal = m['signal'] as string;
-        if (signal === 'SIGCHLD') recOf(m)?.signalListeners.add(signal);
+        if (signal.startsWith('SIG')) recOf(m)?.signalListeners.add(signal);
         ok(send, true);
       },
       'process.setpgid': (m, send) => {
@@ -2388,13 +2459,18 @@ export class ProcessManager {
         if (pty) pty.setRawMode(raw);
         ok(send, true);
       },
+      'tty.interrupt': (_m, send) => {
+        try {
+          const pid = forPid ?? 0;
+          this._deliverSignal(-(this.processes.get(pid)?.pgid ?? pid), 'SIGINT');
+          ok(send, true);
+        } catch (error) { err(send, error); }
+      },
       'tty.resize': (m, send) => {
         const pid = (m['pid'] as number | undefined) ?? forPid ?? 0;
         const cols = m['cols'] as number;
         const rows = m['rows'] as number;
         this.ptyManager.resize(pid, cols, rows);
-        // Emit SIGWINCH to the process with (cols, rows) payload
-        this._deliverSignalWithPayload(pid, 'SIGWINCH', { cols, rows });
         ok(send, true);
       },
     };

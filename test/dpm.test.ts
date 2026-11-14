@@ -524,6 +524,18 @@ test('/bin/dpm npm install reads cwd-relative file tarballs without network acce
   await repl.engine.terminate();
 }, 60_000);
 
+test('/bin/dsh -c installs a cwd-local package archive with dpm i file:./example.tgz', async () => {
+  const repl = await bootRepl(() => {}, { fs: 'memory', skipPidZero: true });
+  const fs = (repl.processManager as unknown as { fs: FSBackend }).fs;
+  await fs.mkdir('/project/app', { recursive: true });
+  await fs.writeFile('/project/app/package.json', '{"name":"app"}\n');
+  await fs.writeFileBytes('/project/app/example.tgz', metadataTarball());
+  const result = await repl.processManager.spawnSync('/bin/dsh', ['-c', 'dpm i file:./example.tgz'], { cwd: '/project/app' });
+  expect(result.status, decode(result.stderr)).toBe(0);
+  expect(await fs.exists('/project/app/node_modules/chalk/package.json')).toBe(true);
+  await repl.engine.terminate();
+}, 60_000);
+
 test('/bin/dpm npm install copies a cwd-relative local directory without node_modules', async () => {
   const repl = await bootRepl(() => {}, { fs: 'memory', skipPidZero: true });
   const fs = (repl.processManager as unknown as { fs: FSBackend }).fs;

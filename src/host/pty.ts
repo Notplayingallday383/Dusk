@@ -13,6 +13,7 @@ export interface PtyHooks {
   onSlaveStdin?: (bytes: Uint8Array) => void;
   onSignal?: (sig: string) => void;
   onSigwinch?: (cols: number, rows: number) => void;
+  onHistory?: (direction: 'previous' | 'next') => string | undefined;
 }
 
 export interface Pty {
@@ -29,6 +30,7 @@ export interface Pty {
   // Resize triggers SIGWINCH on the foreground process group.
   resize(cols: number, rows: number): void;
   setRawMode(raw: boolean): void;
+  setHistory(handler?: (direction: 'previous' | 'next') => string | undefined): void;
   close(): void;
 }
 
@@ -41,6 +43,21 @@ const latin1Bytes = (text: string): Uint8Array => {
 class LineDiscipline {
   private buffer = '';
 
+  private cursor = 0;
+
+  private escape = '';
+
+  private render(onEcho: (bytes: Uint8Array) => void, erasePrevious = false): void {
+    const tail = this.buffer.length - this.cursor;
+    const moveLeft = this.cursor > 0 ? `\x1b[${this.cursor}D` : '';
+    const moveBack = tail > 0 ? `\x1b[${tail}D` : '';
+    if (erasePrevious) {
+      onEcho(new TextEncoder().encode(`\x1b[${this.cursor + 1}D${this.buffer} \x1b[${tail + 1}D`));
+      return;
+    }
+    onEcho(new TextEncoder().encode(`${this.buffer}${moveBack}${moveLeft}`));
+  }
+
   takePending(): Uint8Array | null {
     if (this.buffer.length === 0) return null;
     const pending = latin1Bytes(this.buffer);
@@ -51,29 +68,48 @@ class LineDiscipline {
   // Process input from master toward slave.
   // In cooked mode: handle ^C/^D, echo printable, buffer until \r/\n, emit line.
   // In raw mode: pass through unchanged.
-  processInput(input: Uint8Array, raw: boolean, onEcho: (bytes: Uint8Array) => void, onLine: (bytes: Uint8Array) => void, onSignal: (sig: string) => void): void {
+  processInput(input: Uint8Array, raw: boolean, onEcho: (bytes: Uint8Array) => void, onLine: (bytes: Uint8Array) => void, onSignal: (sig: string) => void, onHistory?: (direction: 'previous' | 'next') => string | undefined): void {
     if (raw) {
       onLine(input);
       return;
     }
-    let str = '';
+    let str = this.escape;
+    this.escape = '';
     for (let i = 0; i < input.length; i++) str += String.fromCharCode(input[i]!);
-    for (const c of str) {
+    for (let index = 0; index < str.length; index++) {
+      const c = str[index]!;
       const code = c.charCodeAt(0);
-      if (code === 3) { onSignal('SIGINT'); continue; }       // ^C
+      if (code === 27 || this.escape.length > 0) {
+        this.escape += c;
+        if (this.escape === '\x1b' || (this.escape.length < 3 && this.escape.startsWith('\x1b['))) continue;
+        if (this.escape === '\x1b[D') { if (this.cursor > 0) this.cursor--; this.escape = ''; continue; }
+        if (this.escape === '\x1b[C') { if (this.cursor < this.buffer.length) this.cursor++; this.escape = ''; continue; }
+        if (this.escape === '\x1b[A' || this.escape === '\x1b[B') {
+          const replacement = onHistory?.(this.escape === '\x1b[A' ? 'previous' : 'next');
+          if (replacement !== undefined) {
+            this.buffer = replacement;
+            this.cursor = replacement.length;
+            this.render(onEcho);
+          }
+          this.escape = '';
+          continue;
+        }
+        this.escape = '';
+        continue;
+      }
+      if (code === 3) { const hadInput = this.buffer.length > 0; onSignal('SIGINT'); this.buffer = ''; this.cursor = 0; if (hadInput) onEcho(new TextEncoder().encode('^C\r\n')); continue; } // ^C
       if (code === 4) {                                         // ^D
         if (this.buffer.length === 0) { onLine(new Uint8Array(0)); }
-        else { onLine(latin1Bytes(this.buffer)); this.buffer = ''; }
+        else { onLine(latin1Bytes(this.buffer)); this.buffer = ''; this.cursor = 0; }
         continue;
       }
       if (code === 28) { onSignal('SIGQUIT'); continue; }     // ^\
       if (code === 26) { onSignal('SIGTSTP'); continue; }     // ^Z
       if (code === 127 || code === 8) {                       // backspace / DEL
-        if (this.buffer.length > 0) {
-          let end = this.buffer.length - 1;
-          while (end > 0 && (this.buffer.charCodeAt(end) & 0xc0) === 0x80) end--;
-          this.buffer = this.buffer.slice(0, end);
-          onEcho(new Uint8Array([8, 32, 8]));  // BS, space, BS
+        if (this.cursor > 0) {
+          this.buffer = this.buffer.slice(0, this.cursor - 1) + this.buffer.slice(this.cursor);
+          this.cursor--;
+          this.render(onEcho, true);
         }
         continue;
       }
@@ -82,10 +118,12 @@ class LineDiscipline {
         onEcho(new Uint8Array([13, 10]));
         onLine(latin1Bytes(this.buffer));
         this.buffer = '';
+        this.cursor = 0;
         continue;
       }
-      this.buffer += c;
-      onEcho(new Uint8Array([code]));
+      this.buffer = this.buffer.slice(0, this.cursor) + c + this.buffer.slice(this.cursor);
+      this.cursor++;
+      onEcho(new TextEncoder().encode(c));
     }
   }
 
@@ -117,6 +155,8 @@ export const createPty = (pid: number, opts: PtyOptions = {}, hooks: PtyHooks = 
   let rows = opts.rows ?? 24;
   let rawMode = false;
   let masterDataCb: ((b: Uint8Array) => void) | null = null;
+  const pendingMasterData: Uint8Array[] = [];
+  let historyHandler = hooks.onHistory;
   const onSlaveStdin = hooks.onSlaveStdin ?? ((_b: Uint8Array): void => { /* drop */ });
   const onSignalHook = hooks.onSignal ?? ((_s: string): void => { /* drop */ });
   const onSigwinchHook = hooks.onSigwinch ?? ((_c: number, _r: number): void => { /* drop */ });
@@ -136,15 +176,18 @@ export const createPty = (pid: number, opts: PtyOptions = {}, hooks: PtyHooks = 
         (echo) => masterDataCb?.(echo),
         (line) => onSlaveStdin(line),
         (sig) => onSignalHook(sig),
+        historyHandler,
       );
     },
     onMasterData(cb) {
       masterDataCb = cb;
+      while (pendingMasterData.length) cb(pendingMasterData.shift()!);
     },
     slaveWrite(bytes) {
       if (closed) return;
       const transformed = discipline.processOutput(bytes, rawMode);
-      masterDataCb?.(transformed);
+      if (masterDataCb) masterDataCb(transformed);
+      else pendingMasterData.push(transformed);
     },
     resize(newCols, newRows) {
       cols = newCols;
@@ -152,11 +195,10 @@ export const createPty = (pid: number, opts: PtyOptions = {}, hooks: PtyHooks = 
       onSigwinchHook(cols, rows);
     },
     setRawMode(raw) {
-      if (raw && !rawMode) {
-        const pending = discipline.takePending();
-        if (pending) onSlaveStdin(pending);
-      }
       rawMode = raw;
+    },
+    setHistory(handler) {
+      historyHandler = handler;
     },
     close() {
       closed = true;
@@ -171,7 +213,7 @@ export interface PtyManager {
   resize(pid: number, cols: number, rows: number): void;
 }
 
-export const createPtyManager = (): PtyManager => {
+export const createPtyManager = (_debug?: (event: unknown) => void): PtyManager => {
   const ptys = new Map<number, Pty>();
   return {
     attach(pid, opts, hooks) {

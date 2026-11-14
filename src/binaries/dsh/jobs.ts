@@ -181,6 +181,13 @@ export class JobManager implements JobControl {
     return true;
   }
 
+  interruptForeground(): boolean {
+    const job = this.foregroundJob;
+    if (!job) return false;
+    signalProcess(job.pid, 'SIGINT');
+    return true;
+  }
+
   notifications(): string {
     let out = '';
     for (const job of [...this.table.values()]) {
