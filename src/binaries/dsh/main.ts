@@ -815,6 +815,9 @@ export const main = async (): Promise<number> => {
       vimCommand,
       externalCommand('tsx'),
       ...hostBinaryNames.map((name) => externalCommand(name)),
+      externalCommand('uv', '/bin/uv', { announceTty: true }),
+      externalCommand('pip', '/bin/pip', { announceTty: true }),
+      externalCommand('pip3', '/bin/pip3', { announceTty: true }),
     ],
   });
 

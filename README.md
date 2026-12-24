@@ -14,6 +14,7 @@ The Terbium edition includes a Terbium-configured DSH prompt, persistent `.bash_
 - **Interactive Node REPL** — `/bin/node` with persistent context across evaluations
 - **SQLite extension** — install `@nightnetwork/dusk-sqlite`, then restart with its explicitly imported host extension
 - **Python** — via Pyodide, accessible from the shell (`python3`) with full stdlib
+- **uv / pip** — `uv`, `pip` and `pip3` run [uv](https://github.com/astral-sh/uv) compiled to WebAssembly by [tholus](https://github.com/KDust7/tholus), with real dependency resolution. Packages they install can be imported from `python3`.
 - **Persistent filesystem (TFS/OPFS)** — files survive page reloads using Origin Private File System, with Terbium `/apps` and `/system` mounts
 - **PTY support** — full pseudo-terminal with line discipline, echo, `^C`/`^D` handling, and `SIGWINCH` resize
 - **DPM package manager** — Rust browser package manager behind `dpm`, `dpx`, `npm`, `npx`, and `pnpm`; installs registry, HTTPS tarball, local tarball (`file:./example.tgz`), and workspace packages
@@ -119,6 +120,7 @@ The main entry point. Boots the runtime, initializes the filesystem, and optiona
 | `via` | `'startRepl' \| 'node'` | `'startRepl'` | How `feed()` routes input — via the pid-0 engine or a spawned `/bin/node` |
 | `skipPidZero` | `boolean` | `false` | Skip creating the pid-0 engine to save ~100MB RAM |
 | `ssh` | `SshOptions` | `undefined` | Host-supplied SSH adapter, explicit host-key policy, and explicit LunaSSH WASM URLs |
+| `uv` | `UvOptions \| false` | `{}` | Package indexes, transport, cache and environment for `uv`/`pip` (see [Python packages](#python-packages-uv)). `false` leaves the commands out. |
 
 ### SSH Adapter
 
@@ -202,6 +204,27 @@ Manages the process tree, binary registry, and inter-process communication.
 | `initEnginePool` / `isPoolWarm` | Pre-compile SpiderMonkey WASI for the legacy runtime only |
 | `prewarmEngine` | Pre-compile the legacy SpiderMonkey WASM binary |
 
+## Python packages (uv)
+
+`uv`, `pip` and `pip3` are backed by [tholus](https://github.com/KDust7/tholus), which compiles [uv](https://github.com/astral-sh/uv) to WebAssembly. Resolution uses uv's real PubGrub resolver, so you get backtracking, lockfiles and readable conflict reports.
+
+```sh
+$ cd ~/project
+$ uv venv
+$ uv pip install rich
+$ python3 -c "import rich; rich.print('[bold]hello[/bold]')"
+```
+
+- Nothing loads at boot. On the first command the uv engine (about 18 MiB of WebAssembly) boots in a worker of its own. Downloads are cached in OPFS, so they survive a reload.
+- `pip X` runs `uv pip X`. When `pip install` has no target and finds no virtualenv, it creates `.venv` in the project first, then installs into it.
+- uv works on Dusk's own filesystem. Before each command Dusk copies the project into uv: the nearest directory with a `pyproject.toml`, `uv.lock`, `.venv` or `requirements.txt`, plus `$VIRTUAL_ENV` when it lies outside that directory. When the command finishes, whatever uv changed is copied back. `node_modules`, `.git` and `__pycache__` are left out, and a project larger than 512 MiB is refused. Because the venv lives in Dusk's filesystem, `ls` sees it, snapshots include it and it survives a reload.
+- `/bin/python3` mounts the active virtualenv before it runs. That is `$VIRTUAL_ENV`, or else the nearest `.venv`. An environment holding extension modules built for a different Python is refused with a warning rather than half-imported.
+- Source distributions build in the browser, because uv runs their PEP 517 hooks in the same Pyodide that `python3` uses.
+- TFS, which backs `/home`, cannot store symlinks. Links uv creates, such as a venv's `bin/python`, are recorded in `.dusk-symlinks.json` and handed back to uv as links next time.
+- `uv run` and `uvx` don't work yet, because they start an interpreter process and the wasm engine can't. Use `python3` with the venv instead.
+
+`bootRepl({ uv })` takes `index` (`indexUrl`, `extraIndexUrls`, `pyodideIndex`), `transport`, `cache` and `env`, which are passed through to tholus. `uv: false` removes the commands. The bridge is also exported as `createUvHost()` for hosts that build their own `ProcessManager`.
+
 ## Shell Commands (Terbium DSH)
 
 `dsh` is the default shell and canonical Terbium terminal shell. Interactive sessions show the Terbium DSH MOTD and a colored prompt in the form `username@hostname ~ cwd:`. It provides a POSIX-compatible environment with built-in commands:
@@ -215,7 +238,7 @@ Manages the process tree, binary registry, and inter-process communication.
 | **Misc** | `date`, `sleep`, `whoami`, `hostname`, `uname`, `which`, `type` |
 | **Node** | `node`, `js-exec` (inline JS evaluation) |
 | **Python** | `python3`, `python` (via Pyodide host IPC) |
-| **Packages** | `dpm`, `dpx`, `npm`, `npx`, `pnpm` |
+| **Packages** | `dpm`, `dpx`, `npm`, `npx`, `pnpm`, `uv`, `pip`, `pip3` |
 
 Shell features: pipes (`|`), redirects (`>`, `>>`, `<`), variables (`$VAR`), subshells, `&&`/`||` chaining, backtick/`$()` command substitution.
 
@@ -380,7 +403,7 @@ npm run typecheck    # type checking only
 npm test             # runs vitest in browser mode (Playwright)
 ```
 
-Tests run in a real browser via `@vitest/browser-playwright` to ensure `SharedArrayBuffer` and OPFS are available.
+Tests run in a real browser via `@vitest/browser-playwright` to ensure `SharedArrayBuffer` and OPFS are available. The uv tests run the real engine offline, plus a fake engine behind tholus's real worker protocol.
 
 ## Contributing
 
