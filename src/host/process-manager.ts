@@ -1801,7 +1801,12 @@ export class ProcessManager {
         send({ value: this.hostBinaries.has(m['command'] as string) });
       },
       'process.listHostBinaries': (_m, send) => {
-        send({ value: [...new Set([...this.hostBinaries.keys(), ...this.streamingHostBinaries.keys()])] });
+        send({
+          value: [
+            ...[...this.hostBinaries.keys()].map((path) => ({ path, streaming: false })),
+            ...[...this.streamingHostBinaries.keys()].map((path) => ({ path, streaming: true })),
+          ],
+        });
       },
       'process.stdinClose': (m, send) => {
         const child = this.processes.get(m['pid'] as number);

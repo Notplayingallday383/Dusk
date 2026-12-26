@@ -222,11 +222,16 @@ const hostBinaryOptions: Record<string, ExternalCommandOptions> = {
 
 const syncedHostBinaries = new WeakMap<Bash, Set<string>>();
 
-const listHostBinaryNames = (): string[] => {
+interface HostBinaryEntry {
+  path: string;
+  streaming: boolean;
+}
+
+const listHostBinaries = (): HostBinaryEntry[] => {
   try {
     const value = getIpc()?.send({ f: 'process.listHostBinaries' }).value;
     return Array.isArray(value)
-      ? value.map(String).filter((name) => name.startsWith('/bin/')).map((name) => name.slice('/bin/'.length))
+      ? (value as HostBinaryEntry[]).filter((entry) => String(entry.path).startsWith('/bin/'))
       : [];
   } catch {
     return [];
@@ -234,16 +239,19 @@ const listHostBinaryNames = (): string[] => {
 };
 
 // Host binaries can be registered after dsh boots, so pick up new ones before each exec.
+// Streaming host binaries attach to the terminal as they write; plain ones run to completion.
 const syncHostBinaryCommands = (bash: Bash): void => {
   let synced = syncedHostBinaries.get(bash);
   if (!synced) {
     synced = new Set();
     syncedHostBinaries.set(bash, synced);
   }
-  for (const name of listHostBinaryNames()) {
+  for (const { path, streaming } of listHostBinaries()) {
+    const name = path.slice('/bin/'.length);
     if (synced.has(name)) continue;
     synced.add(name);
-    bash.registerCommand(externalCommand(name, `/bin/${name}`, hostBinaryOptions[name] ?? { buffered: true }));
+    const options = hostBinaryOptions[name] ?? (streaming ? {} : { buffered: true });
+    bash.registerCommand(externalCommand(name, path, options));
   }
 };
 
