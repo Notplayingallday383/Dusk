@@ -7,7 +7,7 @@ import { esbuildWasmReplacementSource } from './esbuild-wasm';
 import { rollupBrowserReplacementSource, rollupParseAstReplacementSource } from './rollup-browser';
 import { SERIAL_RES_SIZE } from '../protocol/messages';
 import dshBinarySource from '../binaries/dsh/binary-entry.ts?worldsrc';
-import { loadDpmWasmCommand, type DpmHostCapabilities, type DpmHttpResponse, type DpmWasmCommand } from './dpm-wasm';
+import { loadDpmWasmCommand, type DpmHostCapabilities, type DpmHttpResponse, type DpmWasmCommand, type DpmWasmResult } from './dpm-wasm';
 import { BUILTIN_BINARIES, JSH_COMMAND_SET } from './builtin-binaries';
 import { createSocketRegistry, type SocketRegistry, type SocketPair } from './socket-registry';
 import { createStreamRegistry, type StreamRegistry } from './stream-registry';
@@ -575,12 +575,30 @@ export class ProcessManager {
       (await import('../binaries/python3/binary-entry.ts?worldsrc')).default;
     this.registerLazyBinary('/bin/python3', loadPython);
     this.registerLazyBinary('/bin/python', loadPython);
-    const runDpm = async ({ args, cwd, env, stdin }: HostBinaryContext) => {
-      const result = await this.withDpmProjectLock(cwd, async () => {
+    // dpm runs in wasm and returns its output at the end. Its stdout and progress
+    // are forwarded as the capabilities report them. The final stdout is only
+    // written if it was not already streamed, and the final stderr and exit
+    // status are written on completion. kill() marks the run cancelled and
+    // resolves with 130, but a wasm install cannot be interrupted mid-fetch, so
+    // the remaining work finishes in the background and its output is dropped.
+    const runDpm = async (
+      args: string[],
+      cwd: string,
+      env: Record<string, string>,
+      output: { stdout(content: string): Promise<void>; stderr(content: string): Promise<void> },
+    ): Promise<DpmWasmResult> => this.withDpmProjectLock(cwd, async () => {
       const transactionId = this.nextDpmTransactionId++;
       const command = this.dpmWasm ?? await loadDpmWasmCommand();
       const capabilities: DpmHostCapabilities = {
-        read: (path) => this.fs.readFile(path),
+        read: async (path) => {
+          try {
+            return await this.fs.readFile(path);
+          } catch (error) {
+            const code = (error as { name?: unknown; code?: unknown } | undefined)?.name ?? (error as { code?: unknown } | undefined)?.code;
+            if (code === 'ENOENT') throw new Error(`ENOENT: no such file or directory, open '${path}'`);
+            throw error;
+          }
+        },
         atomicWrite: async (path, content) => {
           const temporary = `${path}.dpm-tmp-${transactionId}`;
           await this.fs.writeFile(temporary, content);
@@ -604,27 +622,94 @@ export class ProcessManager {
           await this.fs.writeFileBytes(temporary, content);
           await this.fs.rename(temporary, path);
         },
-        stdout: async () => {},
-        stderr: async () => {},
+        stdout: output.stdout,
+        stderr: output.stderr,
       };
-        return command.execute(args, capabilities, cwd, { env, ...(stdin ? { stdin: Array.from(stdin) } : {}) });
-      });
-      if (!result.plan) return result;
-      const execution = await this.spawnSync(result.plan.command, result.plan.args, {
-        cwd,
-        env: result.plan.env,
-        ...(result.plan.stdin ? { stdin: result.plan.stdin } : {}),
-      });
-      return execution;
+      return command.execute(args, capabilities, cwd, { env });
+    });
+    const dpmBinary = (argsFor: (args: string[]) => string[]): StreamingHostBinary => (ctx) => {
+      let cancelled = false;
+      let activePlan: DuskProcessHandle | undefined;
+      let resolveExit!: (status: number) => void;
+      const exit = new Promise<number>((resolve) => { resolveExit = resolve; });
+      let streamedStdout = '';
+      const output = {
+        stdout: async (content: string) => {
+          streamedStdout += content;
+          if (!cancelled && content) await ctx.stdout(textEncoder.encode(content));
+        },
+        stderr: async (content: string) => {
+          if (!cancelled && content) await ctx.stderr(textEncoder.encode(content));
+        },
+      };
+      const runPlan = async (plan: NonNullable<DpmWasmResult['plan']>): Promise<number> => {
+        const planCwd = plan.cwd ?? ctx.cwd;
+        const planEnv = { ...plan.env };
+        const binDir = `${planCwd.replace(/\/$/, '')}/node_modules/.bin`;
+        if (plan.cwd !== undefined) {
+          planEnv['PATH'] = planEnv['PATH'] ? `${binDir}:${planEnv['PATH']}` : binDir;
+        }
+        const child = await this.spawn(plan.command, plan.args, { cwd: planCwd, env: planEnv });
+        activePlan = child;
+        const stdinReader = ctx.stdin.getReader();
+        void (async () => {
+          try {
+            for (;;) {
+              const { done, value } = await stdinReader.read();
+              if (done) break;
+              await child.stdin.write(value);
+            }
+            await child.stdin.close();
+          } catch { /* stdin closed */ }
+        })();
+        const pump = async (stream: ReadableStream<Uint8Array>, write: (chunk: Uint8Array) => Promise<void>): Promise<void> => {
+          const reader = stream.getReader();
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) return;
+            if (!cancelled) await write(value);
+          }
+        };
+        const [status] = await Promise.all([
+          child.exit,
+          pump(child.stdout, ctx.stdout),
+          pump(child.stderr, ctx.stderr),
+        ]);
+        activePlan = undefined;
+        void stdinReader.cancel().catch(() => {});
+        return status;
+      };
+      const run = async (): Promise<number> => {
+        const result = await runDpm(argsFor(ctx.args), ctx.cwd, ctx.env, output);
+        const stdout = result.stdout ?? '';
+        const unsent = stdout.startsWith(streamedStdout) ? stdout.slice(streamedStdout.length) : stdout;
+        await output.stdout(unsent);
+        await output.stderr(result.stderr ?? '');
+        if (!result.plan) return result.status;
+        return runPlan(result.plan);
+      };
+      void run().then(
+        (status) => resolveExit(cancelled ? 130 : status),
+        async (error) => {
+          await output.stderr(`dpm: ${error instanceof Error ? error.message : String(error)}\n`);
+          resolveExit(cancelled ? 130 : 1);
+        },
+      );
+      return {
+        exit,
+        kill: () => {
+          if (cancelled) return;
+          cancelled = true;
+          try { activePlan?.kill(); } catch { /* best-effort termination */ }
+          resolveExit(130);
+        },
+      };
     };
-    this.registerHostBinary('/bin/dpm', runDpm);
-    this.registerHostBinary('/bin/npm', (context) => runDpm({ ...context, args: ['npm', ...context.args] }));
-    this.registerHostBinary('/bin/pnpm', (context) => runDpm({
-      ...context,
-      args: ['npm', ...(context.args[0] === 'add' ? ['install', ...context.args.slice(1)] : context.args[0] === 'dlx' ? ['exec', ...context.args.slice(1)] : context.args)],
-    }));
-    this.registerHostBinary('/bin/npx', (context) => runDpm({ ...context, args: ['npm', 'exec', ...context.args] }));
-    this.registerHostBinary('/bin/dpx', (context) => runDpm({ ...context, args: ['npm', 'exec', ...context.args] }));
+    this.registerStreamingHostBinary('/bin/dpm', dpmBinary((args) => args));
+    this.registerStreamingHostBinary('/bin/npm', dpmBinary((args) => ['npm', ...args]));
+    this.registerStreamingHostBinary('/bin/pnpm', dpmBinary((args) => ['npm', ...(args[0] === 'add' ? ['install', ...args.slice(1)] : args[0] === 'dlx' ? ['exec', ...args.slice(1)] : args)]));
+    this.registerStreamingHostBinary('/bin/npx', dpmBinary((args) => ['npm', 'exec', ...args]));
+    this.registerStreamingHostBinary('/bin/dpx', dpmBinary((args) => ['npm', 'exec', ...args]));
     for (const [name, src] of Object.entries(BUILTIN_BINARIES)) {
       this.registerBinary(name, src);
     }
