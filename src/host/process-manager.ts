@@ -594,8 +594,9 @@ export class ProcessManager {
           try {
             return await this.fs.readFile(path);
           } catch (error) {
-            const code = (error as { name?: unknown; code?: unknown } | undefined)?.name ?? (error as { code?: unknown } | undefined)?.code;
-            if (code === 'ENOENT') throw new Error(`ENOENT: no such file or directory, open '${path}'`);
+            const code = (error as { code?: unknown } | undefined)?.code;
+            const message = error instanceof Error ? error.message : String(error);
+            if (code === 'ENOENT' || message.startsWith('ENOENT')) throw new Error(`ENOENT: no such file or directory, open '${path}'`);
             throw error;
           }
         },

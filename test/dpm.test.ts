@@ -286,6 +286,18 @@ test('/bin/dpm npm install fetches packument and persists package and lock data 
   await repl.engine.terminate();
 }, 60_000);
 
+test('/bin/npm install without a package.json reports one readable ENOENT line', async () => {
+  const repl = await bootRepl(() => {}, { fs: 'memory', skipPidZero: true });
+  const fs = (repl.processManager as unknown as { fs: FSBackend }).fs;
+  await fs.mkdir('/home/Guest', { recursive: true });
+
+  const result = await repl.processManager.spawnSync('/bin/npm', ['install'], { cwd: '/home/Guest' });
+
+  expect(result.status).toBe(1);
+  expect(decode(result.stderr)).toBe("dpm npm: cannot read /home/Guest/package.json: ENOENT: no such file or directory, open '/home/Guest/package.json'\n");
+  await repl.engine.terminate();
+}, 60_000);
+
 test('/bin/npm install streams npm-like progress while it runs', async () => {
   const requests: string[] = [];
   const repl = await bootRepl(() => {}, {
