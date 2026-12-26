@@ -715,7 +715,7 @@ const runInteractive = async (bash: Bash, jobs: JobManager, control: JobControl,
     }
     current = new AbortController();
     interrupted = false;
-    ttyQuery({ f: 'proc.foregroundCommand', command: script, exitOnInterrupt: true }, true);
+    ttyQuery({ f: 'proc.foregroundCommand', command: script }, true);
     try {
       const code = await runOnce(bash, script, false, control, [], 'dsh', { signal: current.signal, lastExitCode: exitCode, ...(terminal ? { terminal } : {}) });
       exitCode = interrupted ? 130 : code;

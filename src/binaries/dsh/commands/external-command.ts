@@ -5,6 +5,7 @@ import { latin1, stdinBytes } from './command-io';
 type Ipc = { send: (m: unknown) => { value?: unknown; error?: string } };
 
 interface Child {
+  pid?: number;
   stdin: { write(data: Uint8Array): boolean; end(): void };
   stdout: { on(event: 'data', cb: (data?: Uint8Array) => void): void };
   stderr: { on(event: 'data', cb: (data?: Uint8Array) => void): void };
@@ -60,6 +61,10 @@ const runAttached = async (binary: string, args: string[], ctx: CommandContext, 
   const env = environment(ctx);
   if (options.announceTty) env['DUSK_TTY'] = `${terminal.columns()}x${terminal.rows()}`;
   const child = spawnAsync!(binary, args, { cwd: ctx.cwd, env });
+  const onAbort = (): void => {
+    if (child.pid !== undefined) (globalThis as { ipc?: Ipc }).ipc?.send({ f: 'process.kill', pid: child.pid, signal: 'SIGINT' });
+  };
+  ctx.signal?.addEventListener('abort', onAbort, { once: true });
   const encoder = new TextEncoder();
   const out = new TextDecoder();
   const err = new TextDecoder();
@@ -78,17 +83,20 @@ const runAttached = async (binary: string, args: string[], ctx: CommandContext, 
     }
   })();
   const code = await child.exit;
+  ctx.signal?.removeEventListener('abort', onAbort);
   running = false;
   await pump;
   terminal.write(out.decode() + err.decode());
   return { stdout: '', stderr: '', exitCode: code };
 };
 
-const runBuffered = (binary: string, args: string[], ctx: CommandContext): ExecResult => {
+const runBuffered = (binary: string, args: string[], ctx: CommandContext, commandOptions: ExternalCommandOptions): ExecResult => {
   const ipc = (globalThis as { ipc?: Ipc }).ipc;
   if (!ipc) return { stdout: '', stderr: `${binary}: process bridge unavailable\n`, exitCode: 127 };
   const stdin = latin1FromBytes(ctx.stdin);
-  const options: Record<string, unknown> = { cwd: ctx.cwd, env: environment(ctx) };
+  const env = environment(ctx);
+  if (commandOptions.announceTty && ctx.terminal) env['DUSK_TTY'] = `${ctx.terminal.columns()}x${ctx.terminal.rows()}`;
+  const options: Record<string, unknown> = { cwd: ctx.cwd, env };
   if (stdin.length > 0) options['stdin'] = stdinBytes(ctx);
   let reply: ReturnType<Ipc['send']>;
   try {
@@ -112,6 +120,6 @@ export const externalCommand = (name: string, binary = `/bin/${name}`, options: 
   trusted: true,
   async execute(args, ctx) {
     if (ctx.terminal && spawnAsync && !options.buffered) return runAttached(binary, args, ctx, options);
-    return runBuffered(binary, args, ctx);
+    return runBuffered(binary, args, ctx, options);
   },
 });

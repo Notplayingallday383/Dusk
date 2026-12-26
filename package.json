@@ -1,6 +1,6 @@
 {
   "name": "@nightnetwork/dusk",
-  "version": "1.0.1",
+  "version": "1.0.1-tb",
   "description": "Node.js in a browser tab. A complete JavaScript runtime powered by native Web Workers by default, with SpiderMonkey WASI available as an opt-in legacy runtime.",
   "type": "module",
   "license": "Apache-2.0",

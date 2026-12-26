@@ -901,7 +901,11 @@ export class ProcessManager {
     }
     if (INTERRUPTING_SIGNALS.has(signame)) rec.interruptStdinWait?.(signame);
     const dispatch = this.dispatchByPid.get(rec.pid);
-    if (!dispatch) return;
+    if (!dispatch) {
+      // Host binaries have no JS signal handler, so an interrupt terminates them.
+      if (INTERRUPTING_SIGNALS.has(signame)) { try { rec.handle.kill(); } catch { /* already gone */ } }
+      return;
+    }
     const signo = SIGNAL_NUMBERS[signame] ?? 0;
     dispatch(`if (globalThis.__process && globalThis.__process.onSignal) globalThis.__process.onSignal(${JSON.stringify(signame)}, ${signo});`);
   }
@@ -1797,7 +1801,7 @@ export class ProcessManager {
         send({ value: this.hostBinaries.has(m['command'] as string) });
       },
       'process.listHostBinaries': (_m, send) => {
-        send({ value: [...this.hostBinaries.keys()] });
+        send({ value: [...new Set([...this.hostBinaries.keys(), ...this.streamingHostBinaries.keys()])] });
       },
       'process.stdinClose': (m, send) => {
         const child = this.processes.get(m['pid'] as number);

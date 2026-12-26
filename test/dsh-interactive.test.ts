@@ -101,6 +101,34 @@ test('dsh interactive: registered host binaries are available as commands', asyn
   repl.engine.terminate();
 }, 60_000);
 
+test('dsh interactive: ^C aborts a running streaming host binary', async () => {
+  const repl = await bootRepl(() => {}, { fs: 'memory' });
+  let killed = false;
+  let finish!: (status: number) => void;
+  repl.processManager.registerStreamingHostBinary('/bin/uv', () => ({
+    exit: new Promise<number>((resolve) => { finish = resolve; }),
+    kill: () => { killed = true; finish(130); },
+  }));
+  const sh = await repl.processManager.spawn('/bin/dsh', [], { cwd: '/', env: { PATH: '/bin' }, pty: true });
+  let output = '';
+  void pump(sh.stdout, (text) => { output += text; });
+  void pump(sh.stderr, (text) => { output += text; });
+  await sh.stdin.write(new TextEncoder().encode('uv --version\n'));
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+  await sh.stdin.write(new TextEncoder().encode('\x03'));
+  const deadline = Date.now() + 5000;
+  while (!killed && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(killed).toBe(true);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  await sh.stdin.write(new TextEncoder().encode('echo still-alive\n'));
+  const aliveDeadline = Date.now() + 5000;
+  while (!output.includes('still-alive') && Date.now() < aliveDeadline) await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(output).toContain('still-alive');
+  await sh.stdin.close();
+  await Promise.race([sh.exit, new Promise((resolve) => setTimeout(resolve, 1500))]);
+  repl.engine.terminate();
+}, 60_000);
+
 test('dsh interactive: echo hello via stdin', async () => {
   const j = await startJsh();
   await j.waitFor('dsh$ ');
