@@ -33,6 +33,7 @@ export interface DpmExecutionPlan {
   args: string[];
   env: Record<string, string>;
   stdin?: number[];
+  cwd?: string;
 }
 
 export interface DpmExecutionContext {
