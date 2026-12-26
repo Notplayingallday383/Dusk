@@ -3,6 +3,7 @@ import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { worldSource } from './vite-world-source';
 import { nativeWorkerWithoutHmr } from './vite-native-worker-hmr';
+import { tfsBrowserShim } from './vite-tfs-browser';
 import pkg from './package.json';
 
 const projectRoot = dirname(fileURLToPath(import.meta.url));
@@ -34,8 +35,9 @@ const crossOriginIsolation = {
 
 export default defineConfig({
   base: process.env['DUSK_BASE'] ?? '/',
-  plugins: [crossOriginIsolation, nativeWorkerWithoutHmr(), worldSource()],
+  plugins: [crossOriginIsolation, nativeWorkerWithoutHmr(), worldSource(), tfsBrowserShim()],
   worker: { format: 'es' },
+  optimizeDeps: { exclude: ['@terbiumos/tfs'] },
   server: {
     allowedHosts,
     fs: { allow: [projectRoot] },

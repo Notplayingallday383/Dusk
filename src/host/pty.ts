@@ -7,6 +7,7 @@
 export interface PtyOptions {
   cols?: number;
   rows?: number;
+  raw?: boolean;
 }
 
 export interface PtyHooks {
@@ -153,7 +154,7 @@ class LineDiscipline {
 export const createPty = (pid: number, opts: PtyOptions = {}, hooks: PtyHooks = {}): Pty => {
   let cols = opts.cols ?? 80;
   let rows = opts.rows ?? 24;
-  let rawMode = false;
+  let rawMode = opts.raw ?? false;
   let masterDataCb: ((b: Uint8Array) => void) | null = null;
   const pendingMasterData: Uint8Array[] = [];
   let historyHandler = hooks.onHistory;
@@ -170,6 +171,10 @@ export const createPty = (pid: number, opts: PtyOptions = {}, hooks: PtyHooks = 
     get rawMode() { return rawMode; },
     masterWrite(bytes) {
       if (closed) return;
+      if (rawMode) {
+        onSlaveStdin(bytes);
+        return;
+      }
       discipline.processInput(
         bytes,
         rawMode,

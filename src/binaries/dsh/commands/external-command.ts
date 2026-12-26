@@ -48,6 +48,11 @@ export interface ExternalCommandOptions {
    * For host binaries, which get no PTY of their own (see host/uv.ts).
    */
   announceTty?: boolean;
+  /**
+   * Run through spawnSync even when attached to a terminal. Plain host binaries
+   * are not spawnable as processes, so they can only use this path.
+   */
+  buffered?: boolean;
 }
 
 const runAttached = async (binary: string, args: string[], ctx: CommandContext, options: ExternalCommandOptions): Promise<ExecResult> => {
@@ -106,7 +111,7 @@ export const externalCommand = (name: string, binary = `/bin/${name}`, options: 
   name,
   trusted: true,
   async execute(args, ctx) {
-    if (ctx.terminal && spawnAsync) return runAttached(binary, args, ctx, options);
+    if (ctx.terminal && spawnAsync && !options.buffered) return runAttached(binary, args, ctx, options);
     return runBuffered(binary, args, ctx);
   },
 });

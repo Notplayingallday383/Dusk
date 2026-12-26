@@ -53,6 +53,33 @@ test('createPty: ^C in cooked mode fires onSignal SIGINT and does not echo a byt
   expect(master.length).toBe(0);
 });
 
+test('createPty: cooked input echoes once, and raw input is passed through without echo', () => {
+  const slaveIn: Uint8Array[] = [];
+  const master: Uint8Array[] = [];
+  const pty = createPty(4, {}, { onSlaveStdin: (chunk) => slaveIn.push(chunk) });
+  pty.onMasterData((chunk) => master.push(chunk));
+
+  pty.masterWrite(bytes('a'));
+  expect(joinBytes(master)).toBe('a');
+  expect(slaveIn).toHaveLength(0);
+
+  pty.setRawMode(true);
+  pty.masterWrite(bytes('b'));
+  expect(joinBytes(master)).toBe('a');
+  expect(joinBytes(slaveIn)).toBe('b');
+});
+
+test('createPty: raw option starts with direct input and no line-discipline echo', () => {
+  const slaveIn: Uint8Array[] = [];
+  const master: Uint8Array[] = [];
+  const pty = createPty(5, { raw: true }, { onSlaveStdin: (chunk) => slaveIn.push(chunk) });
+  pty.onMasterData((chunk) => master.push(chunk));
+  pty.masterWrite(bytes('x'));
+  expect(pty.rawMode).toBe(true);
+  expect(joinBytes(slaveIn)).toBe('x');
+  expect(master).toHaveLength(0);
+});
+
 test('spawn pty:true: child stdout flows to master with CR-LF translation', async () => {
   const pm = new ProcessManager(createMemoryBackend());
   pm.registerBinary('/bin/say', `process.stdout.write('out\\n'); process.exit(0)`);

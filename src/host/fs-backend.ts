@@ -182,7 +182,7 @@ interface TfsMetadata {
 }
 
 const TFS_METADATA_PATH = '/.dusk-metadata.json';
-const TFS_STORE_PATH = '.TFS_STORE';
+const TFS_INTERNAL_PATHS = ['.TSD', '.TFS_STORE'];
 const TFS_MUTATION_LOCK = 'dusk-tfs-metadata';
 
 const withTfsMutationLock = <T>(task: () => Promise<T>): Promise<T> => {
@@ -199,25 +199,6 @@ const withTfsMutationLock = <T>(task: () => Promise<T>): Promise<T> => {
   })();
 };
 
-const initializeTfsStore = async (): Promise<void> => {
-  const root = await navigator.storage.getDirectory();
-  const handle = await root.getFileHandle(TFS_STORE_PATH, { create: true });
-  if ((await handle.getFile()).size > 0) return;
-  const writable = await handle.createWritable();
-  await writable.write(JSON.stringify({
-    '/.TFS_STORE': { perms: ['r'], uid: 0, gid: 0 },
-  }, null, 2));
-  await writable.close();
-};
-
-const waitForTfsInitialization = async (tfs: TfsInstance): Promise<void> => {
-  const deadline = Date.now() + 5_000;
-  while (!tfs.fs.perms['/.TFS_STORE'] || !tfs.shell.fs.perms['/.TFS_STORE']) {
-    if (Date.now() >= deadline) throw new Error('TFS initialization did not complete');
-    await new Promise((resolve) => setTimeout(resolve, 0));
-  }
-};
-
 const toUint8 = (v: unknown): Uint8Array => {
   if (v instanceof Uint8Array) return v;
   if (v instanceof ArrayBuffer) return new Uint8Array(v);
@@ -231,21 +212,14 @@ const toUint8 = (v: unknown): Uint8Array => {
 
 export const createTfsBackend = async (): Promise<FSBackend> => {
   if (!navigator.locks) throw new Error('Persistent TFS backend requires the Web Locks API for origin-wide metadata serialization');
-  await initializeTfsStore();
   const { TFS } = (await import('@terbiumos/tfs/browser')) as unknown as {
     TFS: { init(): Promise<TfsInstance> };
   };
   const tfs = await TFS.init();
-  await waitForTfsInitialization(tfs);
   const p = tfs.fs.promises;
   const waitForTfsPermission = async (path: string): Promise<void> => {
     const deadline = Date.now() + 5_000;
-    while (true) {
-      try {
-        const handle = await tfs.handle.getFileHandle(TFS_STORE_PATH);
-        const permissions = JSON.parse(await (await handle.getFile()).text()) as Record<string, unknown>;
-        if (permissions[norm(path)]) return;
-      } catch { /* TFS may still have its metadata file open for writing. */ }
+    while (!tfs.fs.perms[norm(path)]) {
       if (Date.now() >= deadline) throw new Error(`TFS metadata did not persist ${path}`);
       await new Promise((resolve) => setTimeout(resolve, 0));
     }
@@ -386,7 +360,7 @@ export const createTfsBackend = async (): Promise<FSBackend> => {
       await withTfsMutationLock(() => writeBytes(path, data));
       emit({ type: 'write', path });
     },
-    readdir: async (path) => (await p.readdir(path)).filter((entry) => !(norm(path) === '/' && entry === TFS_METADATA_PATH.slice(1))),
+    readdir: async (path) => (await p.readdir(path)).filter((entry) => !(norm(path) === '/' && (entry === TFS_METADATA_PATH.slice(1) || TFS_INTERNAL_PATHS.includes(entry)))),
     mkdir: async (path, opts) => {
       await withTfsMutationLock(async () => {
         if (opts?.recursive) {

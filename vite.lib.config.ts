@@ -2,6 +2,7 @@ import { defineConfig } from 'vite';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { worldSource } from './vite-world-source';
+import { isTfsNodeModuleImport, tfsBrowserShim } from './vite-tfs-browser';
 import pkg from './package.json';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -18,7 +19,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 export default defineConfig({
   base: './',
   publicDir: false,
-  plugins: [worldSource()],
+  plugins: [worldSource(), tfsBrowserShim()],
   worker: { format: 'es' },
   define: {
     __DUSK_VERSION__: JSON.stringify(pkg.version),
@@ -35,17 +36,18 @@ export default defineConfig({
     // Externalize runtime deps consumers install themselves. Everything
     // else (including ?worldsrc bundles and worker sources) gets baked in.
     rollupOptions: {
-      external: [
-        '@nightnetwork/dpm',
-        '@nightnetwork/nova',
-        '@terbiumos/tfs',
-        '@wasmer/wasi',
-        '@wasmer/wasmfs',
-        // Node.js builtins referenced by transitive worldsrc bundles (fs,
-        // path, etc.) — these are stubbed inside the WASM guest, but
-        // Rollup will complain if we don't declare them external.
-        /^node:/,
-      ],
+      // A function rather than a list so TFS's `node:module` import can be
+      // bundled through tfsBrowserShim instead of being left for consumers.
+      external: (id, importer) => {
+        if (isTfsNodeModuleImport(id, importer)) return false;
+        return [
+          '@nightnetwork/dpm',
+          '@nightnetwork/nova',
+          '@terbiumos/tfs',
+          '@wasmer/wasi',
+          '@wasmer/wasmfs',
+        ].includes(id) || /^node:/.test(id);
+      },
       output: {
         // Keep the wasm/worker chunks addressable.
         chunkFileNames: 'chunks/[name]-[hash].js',

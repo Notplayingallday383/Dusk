@@ -1362,7 +1362,9 @@ export class ProcessManager {
         const reply = (signal?: string): void => {
           if (signal) { send({ value: [], signal }); return; }
           const chunk = stdinBuffer.shift();
-          if (chunk) send({ value: chunk });
+          if (chunk) {
+            send({ value: chunk });
+          }
           else if (stdinClosed) send({ value: null });
           else send({ value: [] });
         };
@@ -1768,6 +1770,20 @@ export class ProcessManager {
           return;
         }
         void child.handle.stdin.write(data instanceof Uint8Array ? data : Uint8Array.from(data as number[])).then(() => send({ value: true }), (error) => send({ error: formatErr(error) }));
+      },
+      'proc.writeStdin': (m, send) => {
+        const record = callerPid === undefined ? undefined : this.processes.get(callerPid);
+        if (!record || !record.handle.master) {
+          send({ error: 'ENOTTY: process has no PTY stdin' });
+          return;
+        }
+        const data = m['data'];
+        if (!(data instanceof Uint8Array) && !Array.isArray(data)) {
+          send({ error: 'EINVAL: stdin data must be a byte array' });
+          return;
+        }
+        const bytes = data instanceof Uint8Array ? data : Uint8Array.from(data as number[]);
+        void record.handle.stdin.write(bytes).then(() => send({ value: true }), (error) => send({ error: formatErr(error) }));
       },
       'dsh.hostBinaryAttempt': (m, send) => {
         this.trace('dsh-host-binary-attempt', {
@@ -2481,6 +2497,10 @@ export class ProcessManager {
         const fd = m['fd'] as number;
         const pty = this.ptyManager.get(pid);
         ok(send, !!pty && (fd === 0 || fd === 1 || fd === 2));
+      },
+      'tty.getRawMode': (m, send) => {
+        const pid = (m['pid'] as number | undefined) ?? forPid ?? 0;
+        ok(send, this.ptyManager.get(pid)?.rawMode ?? false);
       },
       'tty.getWinSize': (m, send) => {
         const pid = (m['pid'] as number | undefined) ?? forPid ?? 0;

@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { playwright } from '@vitest/browser-playwright';
 import { worldSource } from './vite-world-source';
 import { nativeWorkerWithoutHmr } from './vite-native-worker-hmr';
+import { tfsBrowserShim } from './vite-tfs-browser';
 import pkg from './package.json';
 
 const projectRoot = dirname(fileURLToPath(import.meta.url));
@@ -18,9 +19,9 @@ export default defineConfig({
     },
     fs: { allow: [projectRoot, novaPackage] },
   },
-  plugins: [nativeWorkerWithoutHmr(), worldSource()],
+  plugins: [nativeWorkerWithoutHmr(), worldSource(), tfsBrowserShim()],
   worker: { format: 'es' },
-  optimizeDeps: { include: ['@wasmer/wasi', '@wasmer/wasi/lib/bindings/browser', '@wasmer/wasmfs', 'buffer', '@terbiumos/tfs/browser', '@tholus/core', '@tholus/pyodide'], exclude: ['@nightnetwork/nova'] },
+  optimizeDeps: { include: ['@wasmer/wasi', '@wasmer/wasi/lib/bindings/browser', '@wasmer/wasmfs', 'buffer', '@tholus/core', '@tholus/pyodide'], exclude: ['@nightnetwork/nova', '@terbiumos/tfs'] },
   define: {
     __DUSK_VERSION__: JSON.stringify(pkg.version),
   },

@@ -26,7 +26,7 @@ import { unzipCommand, zipCommand } from './commands/zip-command';
 import { patchCommand } from './commands/patch-command';
 import { lessCommand, moreCommand } from './commands/pager-command';
 import { nanoCommand, viCommand, vimCommand } from './commands/editor-command';
-import { externalCommand } from './commands/external-command';
+import { externalCommand, type ExternalCommandOptions } from './commands/external-command';
 import { JobManager, PauseGate } from './jobs';
 import { History, KeyReader, LineEditor } from './line-editor';
 import { createCompleter } from './completion';
@@ -214,6 +214,39 @@ interface RunControls {
   terminal?: TerminalAccess;
 }
 
+const hostBinaryOptions: Record<string, ExternalCommandOptions> = {
+  uv: { announceTty: true },
+  pip: { announceTty: true },
+  pip3: { announceTty: true },
+};
+
+const syncedHostBinaries = new WeakMap<Bash, Set<string>>();
+
+const listHostBinaryNames = (): string[] => {
+  try {
+    const value = getIpc()?.send({ f: 'process.listHostBinaries' }).value;
+    return Array.isArray(value)
+      ? value.map(String).filter((name) => name.startsWith('/bin/')).map((name) => name.slice('/bin/'.length))
+      : [];
+  } catch {
+    return [];
+  }
+};
+
+// Host binaries can be registered after dsh boots, so pick up new ones before each exec.
+const syncHostBinaryCommands = (bash: Bash): void => {
+  let synced = syncedHostBinaries.get(bash);
+  if (!synced) {
+    synced = new Set();
+    syncedHostBinaries.set(bash, synced);
+  }
+  for (const name of listHostBinaryNames()) {
+    if (synced.has(name)) continue;
+    synced.add(name);
+    bash.registerCommand(externalCommand(name, `/bin/${name}`, hostBinaryOptions[name] ?? { buffered: true }));
+  }
+};
+
 const runOnce = async (
   bash: Bash,
   script: string,
@@ -240,6 +273,7 @@ const runOnce = async (
     ...(controls.lastExitCode !== undefined ? { lastExitCode: controls.lastExitCode } : {}),
     ...(controls.terminal ? { terminal: controls.terminal } : {}),
   };
+  syncHostBinaryCommands(bash);
   const result = await bash.exec(script, opts);
   // Persist any cd from this invocation. just-bash's exec restores state.cwd
   // after the call, but exposes the final PWD via result.env. Pull that
@@ -483,6 +517,15 @@ const createHistory = (fs: FsGlobal | undefined, proc: ProcessGlobal): History =
   } : undefined);
 };
 
+const ttyIsRaw = (): boolean => ttyQuery({ f: 'tty.getRawMode' }, false);
+
+const writeStdinChunk = async (bytes: Uint8Array): Promise<void> => {
+  const ipc = getIpc();
+  if (!ipc) return;
+  const result = ipc.send({ f: 'proc.writeStdin', data: Array.from(bytes) });
+  if (result.error) throw new Error(result.error);
+};
+
 const historyBuiltin = (history: History, args: string[]): ExecResult => {
   if (args[0] === '-c') {
     history.clear();
@@ -503,7 +546,7 @@ const runInteractive = async (bash: Bash, jobs: JobManager, control: JobControl,
   if (!getIpc()) { stderr.write('dsh: no stdin available\n'); return 1; }
 
   const decoder = new TextDecoder();
-  const isTty = ttyQuery({ f: 'tty.isatty', fd: 0 }, false);
+    const isTty = ttyQuery({ f: 'tty.isatty', fd: 0 }, false);
 
   const pollChunk = async (timeoutMs?: number): Promise<Uint8Array | null | undefined> => {
     const deadline = timeoutMs === undefined ? Infinity : Date.now() + timeoutMs;
@@ -572,6 +615,7 @@ const runInteractive = async (bash: Bash, jobs: JobManager, control: JobControl,
   const keys = new KeyReader(async (timeoutMs) => {
     const chunk = await pollChunk(timeoutMs);
     if (chunk === null || chunk === undefined) return chunk;
+    if (isTty && !ttyIsRaw()) return '';
     let decoded = decoder.decode(chunk, { stream: true });
       if (decoded.includes('\x03')) {
         for (const char of decoded) {
@@ -628,12 +672,12 @@ const runInteractive = async (bash: Bash, jobs: JobManager, control: JobControl,
   stdout.write(`${white}TerbiumOS [Version: ${version}]${reset}\r\n`);
   stdout.write(`${white}Type 'help' for a list of commands.${reset}\r\n`);
   while (true) {
-    const notices = jobs.notifications();
-    if (notices) stderr.write(notices);
+      const notices = jobs.notifications();
+      if (notices) stderr.write(notices);
     let line: string | null;
     if (editor) {
-      setRaw(true);
       try {
+        setRaw(true);
         line = await editor.readLine(prompt());
       } finally {
         setRaw(false);
@@ -772,18 +816,6 @@ export const main = async (): Promise<number> => {
     builtin: (name, builtinArgs) => (name === 'history' ? Promise.resolve(historyBuiltin(history, builtinArgs)) : jobs.builtin(name, builtinArgs)),
   };
 
-  const ipc = getIpc();
-  const hostBinaryNames = (() => {
-    try {
-      const value = ipc?.send({ f: 'process.listHostBinaries' }).value;
-      return Array.isArray(value)
-        ? value.map(String).filter((name) => name.startsWith('/bin/')).map((name) => name.slice('/bin/'.length))
-        : [];
-    } catch {
-      return [];
-    }
-  })();
-
   const bash = new Bash({
     fs: jbFs,
     // Enable JS: registers `js-exec` and `node` commands that route to a
@@ -814,10 +846,6 @@ export const main = async (): Promise<number> => {
       viCommand,
       vimCommand,
       externalCommand('tsx'),
-      ...hostBinaryNames.map((name) => externalCommand(name)),
-      externalCommand('uv', '/bin/uv', { announceTty: true }),
-      externalCommand('pip', '/bin/pip', { announceTty: true }),
-      externalCommand('pip3', '/bin/pip3', { announceTty: true }),
     ],
   });
 
