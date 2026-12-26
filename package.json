@@ -48,7 +48,7 @@
     "prepublishOnly": "npm run verify:release"
   },
   "dependencies": {
-    "@nightnetwork/dpm": "file:E:/Files/dpm-upgradesx/nightnetwork-dpm-1.0.0.tgz",
+    "@nightnetwork/dpm": "https://github.com/Notplayingallday383/dpm/releases/download/1.0-tb1/release.tgz",
     "@nightnetwork/moonbeam": "^1.1.1",
     "@nightnetwork/nova": "^1.1.0"
   },
