@@ -286,6 +286,44 @@ test('/bin/dpm npm install fetches packument and persists package and lock data 
   await repl.engine.terminate();
 }, 60_000);
 
+test('/bin/npm install streams npm-like progress while it runs', async () => {
+  const requests: string[] = [];
+  const repl = await bootRepl(() => {}, {
+    fs: 'memory',
+    skipPidZero: true,
+    net: { loadLibcurl: async () => stubLibcurl(requests) as never, proxyUrl: 'wss://stub/ws/' },
+  });
+  const fs = (repl.processManager as unknown as { fs: FSBackend }).fs;
+  await fs.mkdir('/project', { recursive: true });
+  await fs.mkdir('/usr/bin', { recursive: true });
+  await fs.writeFile('/project/package.json', '{"name":"app"}\n');
+
+  const child = await repl.processManager.spawn('/bin/npm', ['install', 'chalk'], { cwd: '/project' });
+  const events: string[] = [];
+  const collect = async (stream: ReadableStream<Uint8Array>, label: string): Promise<void> => {
+    const reader = stream.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      events.push(`${label}:${decode(value)}`);
+    }
+  };
+  const reading = Promise.all([collect(child.stderr, 'stderr'), collect(child.stdout, 'stdout')]);
+  const status = await child.exit;
+  await reading;
+
+  expect(status).toBe(0);
+  const stderr = events.filter((event) => event.startsWith('stderr:')).join('');
+  expect(stderr).toContain('resolving chalk@5.4.1\n');
+  expect(stderr).toContain('fetched chalk@5.4.1\n');
+  expect(stderr).toContain('added 1 package\n');
+  const firstProgress = events.findIndex((event) => event.startsWith('stderr:'));
+  const installed = events.findIndex((event) => event.startsWith('stdout:') && event.includes('installed chalk@5.4.1'));
+  expect(firstProgress).toBeGreaterThanOrEqual(0);
+  expect(firstProgress).toBeLessThan(installed);
+  await repl.engine.terminate();
+}, 60_000);
+
 test('/bin/dpm selects the highest version for an npm comparator conjunction', async () => {
   const tarball = metadataTarball();
   const integrity = `sha512-${btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest('SHA-512', tarball.slice().buffer))))}`;
