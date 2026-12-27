@@ -64,12 +64,14 @@ export const python3Command: Command = {
     } else if (readStdinFlag) {
       code = stdinText; displayName = '<stdin>';
     } else if (scriptPath !== null) {
+      const absoluteScriptPath = scriptPath.startsWith('/') ? scriptPath : `${ctx.cwd.replace(/\/$/, '')}/${scriptPath.replace(/^\.\//, '')}`;
       try {
-        code = await ctx.fs.readFile(scriptPath);
+        code = await ctx.fs.readFile(absoluteScriptPath);
       } catch (e) {
         return { stdout: '', stderr: "python3: can't open file '" + scriptPath + "': " + (e instanceof Error ? e.message : String(e)) + '\n', exitCode: 2 };
       }
       displayName = scriptPath;
+      scriptPath = absoluteScriptPath;
     } else if (stdinText.trim().length > 0) {
       // Piped SQL/code: treat stdin as script (like /bin/python3 does).
       code = stdinText; displayName = '<stdin>';
