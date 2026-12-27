@@ -33,14 +33,15 @@ test('createPty hooks: cooked mode flushes a line to onSlaveStdin and echoes CR-
   expect(sigs).toEqual([]);
 });
 
-test('createPty: slaveWrite applies ONLCR in cooked mode and passes through in raw', () => {
+test('createPty: slaveWrite applies ONLCR in cooked and raw mode', () => {
   const master: Uint8Array[] = [];
   const pty = createPty(2, {});
   pty.onMasterData((b) => master.push(b));
   pty.slaveWrite(bytes('out\n'));
   pty.setRawMode(true);
   pty.slaveWrite(bytes('raw\n'));
-  expect(joinBytes(master)).toBe('out\r\nraw\n');
+  pty.slaveWrite(bytes('crlf\r\n'));
+  expect(joinBytes(master)).toBe('out\r\nraw\r\ncrlf\r\n');
 });
 
 test('createPty: ^C in cooked mode fires onSignal SIGINT and does not echo a byte', () => {

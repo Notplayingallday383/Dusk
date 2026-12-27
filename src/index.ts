@@ -13,6 +13,7 @@ import { createMountBackend } from './host/fs-mount';
 import { createFileSystemAccessBackend } from './host/fs-access';
 import { exportSnapshot, importSnapshot, type SnapshotExportOptions, type SnapshotImportOptions } from './host/snapshot';
 import { createPythonFuncs, loadPyodide } from './host/python';
+import { createPythonStreamBinary, PYTHON_STREAM_BINARY } from './host/python-stream';
 import { createUvHost, type UvHost, type UvOptions } from './host/uv';
 import { loadDuskExtensions, type DuskExtensionHost } from './host/extensions';
 import { startRepl, type DuskRepl } from './repl/repl';
@@ -270,6 +271,7 @@ export const bootRepl = async (
     pm.registerStreamingHostBinary('/bin/pip', uv.pip);
     pm.registerStreamingHostBinary('/bin/pip3', uv.pip);
   }
+  pm.registerStreamingHostBinary(PYTHON_STREAM_BINARY, createPythonStreamBinary({ fs: backend }));
 
   // Optionally skip pid-0 — saves ~100MB of RAM by not spawning an entire
   // SpiderMonkey Worker for the `feed()` path. Only meaningful for callers

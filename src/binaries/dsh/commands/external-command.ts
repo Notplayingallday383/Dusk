@@ -71,6 +71,8 @@ const runAttached = async (binary: string, args: string[], ctx: CommandContext, 
   child.stdout.on('data', (data) => { if (data) terminal.write(out.decode(data, { stream: true })); });
   child.stderr.on('data', (data) => { if (data) terminal.write(err.decode(data, { stream: true })); });
   let running = true;
+  // Keys go to the child as typed, so the terminal must be raw while it runs.
+  terminal.setRaw(true);
   const pump = (async () => {
     while (running) {
       const key = await terminal.pollKey(50);
@@ -82,7 +84,7 @@ const runAttached = async (binary: string, args: string[], ctx: CommandContext, 
       if (key !== undefined) child.stdin.write(encoder.encode(key));
     }
   })();
-  const code = await child.exit;
+  const code = await child.exit.finally(() => terminal.setRaw(false));
   ctx.signal?.removeEventListener('abort', onAbort);
   running = false;
   await pump;

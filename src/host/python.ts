@@ -20,6 +20,7 @@ import { createEnvMounter, type EnvMounter } from './python-env';
 type PyodideInterface = {
   runPython: (code: string) => unknown;
   runPythonAsync: (code: string) => Promise<unknown>;
+  globals: { get: (name: string) => unknown };
   FS: {
     writeFile: (path: string, data: string | Uint8Array) => void;
     readFile: (path: string, opts?: { encoding?: string }) => string | Uint8Array;
@@ -75,6 +76,70 @@ const mounterFor = (fs: FSBackend): EnvMounter => {
   let mounter = mounters.get(fs);
   if (!mounter) { mounter = createEnvMounter(fs); mounters.set(fs, mounter); }
   return mounter;
+};
+
+// Runs `code` as the __main__ script of the shared interpreter, with input()
+// answered by `readLine` instead of the buffered stdin. The whole call is
+// made through callPromising so run_sync can block Python on a host promise
+// (JS Promise Integration). Without JSPI the call runs plainly and input()
+// fails with an error, as it did before.
+const interactiveRunner = `
+def __dusk_run_interactive(code, argv, script_path, readline):
+    import sys, builtins
+    from pyodide.ffi import run_sync
+    sys.argv = list(argv)
+    saved_input = builtins.input
+    def __dusk_input(prompt=''):
+        line = run_sync(readline(str(prompt)))
+        if line is None:
+            raise EOFError('EOF when reading a line')
+        return str(line)
+    builtins.input = __dusk_input
+    globals_ = {'__name__': '__main__', '__builtins__': builtins}
+    if script_path is not None:
+        globals_['__file__'] = script_path
+    try:
+        exec(compile(code, argv[0], 'exec'), globals_)
+    finally:
+        builtins.input = saved_input
+`;
+
+export interface InteractivePythonRun {
+  fs: FSBackend;
+  code: string;
+  argv: string[];
+  scriptPath?: string;
+  cwd?: string;
+  env?: Record<string, string>;
+  readLine: (prompt: string) => Promise<string | null>;
+  stdout: (text: string) => void;
+  stderr: (text: string) => void;
+}
+
+export const runPythonInteractive = async (run: InteractivePythonRun): Promise<number> => {
+  const py = await loadPyodide();
+  if (run.cwd !== undefined) {
+    const outcome = await mounterFor(run.fs).sync(py as unknown as Parameters<EnvMounter['sync']>[0], run.cwd, run.env ?? {});
+    if (outcome.warning) run.stderr(`python3: ${outcome.warning}\n`);
+  }
+  py.setStdout({ batched: (s) => run.stdout(asStr(s) + '\n') });
+  py.setStderr({ batched: (s) => run.stderr(asStr(s) + '\n') });
+  py.runPython(interactiveRunner);
+  const runner = py.globals.get('__dusk_run_interactive') as unknown as {
+    callPromising?: (...args: unknown[]) => Promise<unknown>;
+    (...args: unknown[]): unknown;
+  };
+  // JS null would reach Python as jsnull, not None, so end of input is undefined here.
+  const readLine = (prompt: string): Promise<string | undefined> => run.readLine(prompt).then((line) => line ?? undefined);
+  const args = [run.code, run.argv, run.scriptPath ?? null, readLine] as const;
+  try {
+    if (typeof runner.callPromising === 'function') await runner.callPromising(...args);
+    else await runner(...args);
+    return 0;
+  } catch (e) {
+    run.stderr(e instanceof Error ? e.message + '\n' : String(e) + '\n');
+    return 1;
+  }
 };
 
 export const createPythonFuncs = (fs: FSBackend): FuncTable => ({

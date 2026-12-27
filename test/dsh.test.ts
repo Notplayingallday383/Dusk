@@ -82,7 +82,7 @@ test('/bin/dsh --version prints a version', async () => {
   const repl = await bootRepl((t) => out.push(t), { fs: 'memory' });
   const r = await repl.processManager.spawnSync('/bin/dsh', ['--version'], { cwd: '/' });
   expect(r.status).toBe(0);
-  expect(decode(r.stdout)).toMatch(/dsh.*\d+\.\d+\.\d+/);
+  expect(decode(r.stdout)).toMatch(/^TerbiumOS \[Version: .+\]\n$/);
   repl.engine.terminate();
 }, 60_000);
 

@@ -19,6 +19,7 @@ import { assertAllowed, type NetworkPolicy } from './network-policy';
 import { createCryptoFuncs } from './crypto-funcs';
 import { createFsFuncs } from './fs-funcs';
 import { formatHostError } from './host-errors';
+import { createLineInput, type LineInput } from './line-input';
 
 const SIGNAL_NUMBERS: Record<string, number> = {
   SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5, SIGABRT: 6, SIGBUS: 7, SIGFPE: 8,
@@ -85,6 +86,12 @@ export interface StreamingHostBinaryContext {
   stdin: ReadableStream<Uint8Array>;
   stdout(chunk: Uint8Array): Promise<void>;
   stderr(chunk: Uint8Array): Promise<void>;
+  /**
+   * Ask the attached terminal for one line. Typed keys come from `stdin` and are
+   * echoed to stdout; resolves on Enter, or null when input ends (Ctrl-D or the
+   * process being killed). Reading `stdin` directly while this is in use is undefined.
+   */
+  readLine(prompt?: string): Promise<string | null>;
 }
 
 export interface StreamingHostProcess {
@@ -575,6 +582,7 @@ export class ProcessManager {
       (await import('../binaries/python3/binary-entry.ts?worldsrc')).default;
     this.registerLazyBinary('/bin/python3', loadPython);
     this.registerLazyBinary('/bin/python', loadPython);
+
     // dpm runs in wasm and returns its output at the end. Its stdout and progress
     // are forwarded as the capabilities report them. The final stdout is only
     // written if it was not already streamed, and the final stderr and exit
@@ -1337,6 +1345,7 @@ export class ProcessManager {
         handle.kill();
       };
       this.watchProcess(pid, cmd, args, options, handle);
+      let lineInput: LineInput | undefined;
       void Promise.resolve().then(() => streamingHostBinary({
         args,
         cwd: options.cwd ?? '/',
@@ -1344,6 +1353,10 @@ export class ProcessManager {
         stdin,
         stdout: (chunk) => trackHostWrite(writeStdout(chunk)),
         stderr: (chunk) => trackHostWrite(writeStderr(chunk)),
+        readLine: (prompt = '') => {
+          lineInput ??= createLineInput(stdin, (text) => trackHostWrite(writeStdout(textEncoder.encode(text))));
+          return lineInput.readLine(prompt);
+        },
       })).then((hostProcess) => {
         if (settled) {
           try { hostProcess.kill(); } catch { /* best-effort termination */ }
@@ -1595,6 +1608,7 @@ export class ProcessManager {
         return out;
       };
       let status: number;
+      let lineInput: LineInput | undefined;
       try {
         const process = await streamingHostBinary({
           args,
@@ -1603,6 +1617,10 @@ export class ProcessManager {
           stdin,
           stdout: async (chunk) => { stdout.push(chunk.slice()); },
           stderr: async (chunk) => { stderr.push(chunk.slice()); },
+          readLine: (prompt = '') => {
+            lineInput ??= createLineInput(stdin, async (text) => { stdout.push(textEncoder.encode(text)); });
+            return lineInput.readLine(prompt);
+          },
         });
         status = await process.exit;
       } catch (error) {

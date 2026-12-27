@@ -128,11 +128,10 @@ class LineDiscipline {
     }
   }
 
-  // Process output from slave toward master.
-  // In cooked mode: expand \n → \r\n (ONLCR) unless already preceded by \r.
-  // In raw mode: pass through unchanged.
-  processOutput(bytes: Uint8Array, raw: boolean): Uint8Array {
-    if (raw) return bytes;
+  // Process output from slave toward master: expand \n → \r\n (ONLCR) unless
+  // already preceded by \r. Raw mode only affects input, so output is always
+  // converted; otherwise programs that print bare \n staircase in the terminal.
+  processOutput(bytes: Uint8Array): Uint8Array {
     let extra = 0;
     for (let i = 0; i < bytes.length; i++) {
       if (bytes[i] === 0x0a && (i === 0 || bytes[i - 1] !== 0x0d)) extra++;
@@ -190,7 +189,7 @@ export const createPty = (pid: number, opts: PtyOptions = {}, hooks: PtyHooks = 
     },
     slaveWrite(bytes) {
       if (closed) return;
-      const transformed = discipline.processOutput(bytes, rawMode);
+      const transformed = discipline.processOutput(bytes);
       if (masterDataCb) masterDataCb(transformed);
       else pendingMasterData.push(transformed);
     },

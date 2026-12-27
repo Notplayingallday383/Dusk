@@ -5,8 +5,13 @@
 
 // @ts-nocheck
 import type { Command, CommandContext, ExecResult } from '../../../vendor/just-bash/types';
+import { externalCommand } from './external-command';
 
 type Ipc = { send: (m: unknown, i?: boolean) => { value?: unknown; error?: string } };
+
+// Must match PYTHON_STREAM_BINARY in src/host/python-stream.ts (not imported:
+// host code does not belong in the dsh worker bundle).
+const attachedPython = externalCommand('python3', '/usr/libexec/dusk/python3');
 
 const call = (f: string, args: Record<string, unknown> = {}): unknown => {
   const ipc = (globalThis as { ipc?: Ipc }).ipc;
@@ -56,6 +61,12 @@ export const python3Command: Command = {
     }
 
     const stdinText = typeof ctx.stdin === 'string' ? ctx.stdin : '';
+
+    // At a terminal, run scripts attached so input() can prompt the user.
+    // Piped stdin and REPL-less runs without a terminal stay buffered below.
+    if (ctx.terminal && stdinText.length === 0 && !readStdinFlag && (inlineCode !== null || scriptPath !== null)) {
+      return attachedPython.execute(argv, ctx);
+    }
 
     let code: string;
     let displayName = '<string>';
