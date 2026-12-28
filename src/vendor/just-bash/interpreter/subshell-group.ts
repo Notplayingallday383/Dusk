@@ -29,6 +29,7 @@ import {
 import { expandWord } from "./expansion.js";
 import { getErrorMessage } from "./helpers/errors.js";
 import { checkFdLimit, failure, result } from "./helpers/result.js";
+import { isWasmFile } from "./command-resolution.js";
 import {
   applyRedirections,
   preOpenOutputRedirects,
@@ -322,6 +323,43 @@ export type ExecuteScriptFn = (node: ScriptNode) => Promise<ExecResult>;
  * This handles executable files that don't have registered command handlers.
  * The script runs in a subshell-like environment with its own positional parameters.
  */
+// Runs `command` on the host through the process.spawnSync bridge, the same
+// path a /bin command takes. Callers check that globalThis.ipc exists first.
+const spawnOnHost = (
+  ipc: { send: (m: unknown) => { value?: unknown; error?: string } },
+  ctx: InterpreterContext,
+  command: string,
+  args: string[],
+  stdin: string,
+): ExecResult => {
+  // Encode stdin (a string in just-bash) as a byte array for the host.
+  const stdinBytes: number[] = [];
+  for (let i = 0; i < stdin.length; i++) stdinBytes.push(stdin.charCodeAt(i) & 0xff);
+  const spawnOpts: Record<string, unknown> = { cwd: ctx.state.cwd };
+  if (stdinBytes.length > 0) spawnOpts.stdin = stdinBytes;
+  // Materialise env into a plain object snapshot so the host sees the
+  // current shell env (PATH, HOME, etc.).
+  const envObj: Record<string, string> = {};
+  for (const [k, v] of ctx.state.env.entries()) envObj[k] = String(v);
+  spawnOpts.env = envObj;
+  const res = ipc.send({ f: "process.spawnSync", command, args, options: spawnOpts });
+  if (res.error) {
+    return failure(`${command}: ${res.error}\n`, 127);
+  }
+  const value = res.value as { stdout?: number[]; stderr?: number[]; status?: number } | undefined;
+  const bytesToStr = (bs: number[] | undefined): string => {
+    if (!bs || bs.length === 0) return "";
+    let s = "";
+    for (let i = 0; i < bs.length; i++) s += String.fromCharCode(bs[i]! & 0xff);
+    return s;
+  };
+  return result(
+    bytesToStr(value?.stdout),
+    bytesToStr(value?.stderr),
+    value?.status ?? 0,
+  );
+};
+
 export async function executeUserScript(
   ctx: InterpreterContext,
   scriptPath: string,
@@ -329,6 +367,14 @@ export async function executeUserScript(
   stdin: string,
   executeScript: ExecuteScriptFn,
 ): Promise<ExecResult> {
+  // WebAssembly modules are WASI commands run by the host. They need no
+  // execute bit, so this check happens before the script is read as text.
+  if (await isWasmFile(ctx.fs, scriptPath)) {
+    const g = globalThis as { ipc?: { send: (m: unknown) => { value?: unknown; error?: string } } };
+    if (!g.ipc) return failure(`bash: ${scriptPath}: cannot execute binary file\n`, 126);
+    return spawnOnHost(g.ipc, ctx, scriptPath, args, stdin);
+  }
+
   // Read the script content
   let content: string;
   try {
@@ -364,35 +410,7 @@ export async function executeUserScript(
       // globalThis. If ipc isn't available (non-DuskJS host), fall back to
       // stripping the shebang and parsing as bash — same as before.
       const g = globalThis as { ipc?: { send: (m: unknown) => { value?: unknown; error?: string } } };
-      if (g.ipc) {
-        // Encode stdin (a string in just-bash) as a byte array for the host.
-        const stdinBytes: number[] = [];
-        for (let i = 0; i < stdin.length; i++) stdinBytes.push(stdin.charCodeAt(i) & 0xff);
-        const spawnArgs = [scriptPath, ...args];
-        const spawnOpts: Record<string, unknown> = { cwd: ctx.state.cwd };
-        if (stdinBytes.length > 0) spawnOpts.stdin = stdinBytes;
-        // Materialise env into a plain object snapshot so the host sees the
-        // current shell env (PATH, HOME, etc.).
-        const envObj: Record<string, string> = {};
-        for (const [k, v] of ctx.state.env.entries()) envObj[k] = String(v);
-        spawnOpts.env = envObj;
-        const res = g.ipc.send({ f: "process.spawnSync", command: interpreter, args: spawnArgs, options: spawnOpts });
-        if (res.error) {
-          return failure(`${interpreter}: ${res.error}\n`, 127);
-        }
-        const value = res.value as { stdout?: number[]; stderr?: number[]; status?: number } | undefined;
-        const bytesToStr = (bs: number[] | undefined): string => {
-          if (!bs || bs.length === 0) return "";
-          let s = "";
-          for (let i = 0; i < bs.length; i++) s += String.fromCharCode(bs[i]! & 0xff);
-          return s;
-        };
-        return result(
-          bytesToStr(value?.stdout),
-          bytesToStr(value?.stderr),
-          value?.status ?? 0,
-        );
-      }
+      if (g.ipc) return spawnOnHost(g.ipc, ctx, interpreter, [scriptPath, ...args], stdin);
     }
     if (firstNewline !== -1) {
       content = content.slice(firstNewline + 1);

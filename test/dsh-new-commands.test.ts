@@ -217,10 +217,9 @@ test('shebang router: custom /bin node script receives --help via dsh', async ()
   }
 }, 60_000);
 
-// TFS-authored scripts under /tmp get mode 0o644 (see TfsFs.stat — only
-// /bin/* and /usr/bin/* get 0o755 executable bits), so `chmod +x` is a no-op
-// and just-bash refuses to execute them. Instead invoke /bin/node directly
-// — that's what the shebang router does under the hood anyway.
+// TFS-authored scripts under /tmp get mode 0o644 by default (see TfsFs.stat),
+// and just-bash refuses to execute a file without an execute bit. Invoke
+// /bin/node directly — that's what the shebang router does under the hood anyway.
 test('shebang stripping: /bin/node runs a #!/bin/node script from TFS', async () => {
   const out: string[] = [];
   const { bootRepl } = await import('../src/index');

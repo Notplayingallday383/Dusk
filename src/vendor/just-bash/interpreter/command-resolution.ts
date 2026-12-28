@@ -28,6 +28,21 @@ export type ResolveCommandResult =
   | { error: "not_found" | "permission_denied"; path?: string }
   | null;
 
+const WASM_MAGIC: readonly number[] = [0x00, 0x61, 0x73, 0x6d];
+
+/**
+ * True when the file starts with the WebAssembly magic bytes (\0asm). Such
+ * files run on the host as WASI commands, so they do not need an execute bit.
+ */
+export async function isWasmFile(fs: IFileSystem, path: string): Promise<boolean> {
+  try {
+    const bytes = await fs.readFileBuffer(path);
+    return bytes.length >= WASM_MAGIC.length && WASM_MAGIC.every((byte, i) => bytes[i] === byte);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Resolve a command name to its implementation via PATH lookup.
  * Returns the command and its resolved path, or null if not found.
@@ -64,6 +79,10 @@ export async function resolveCommand(
       // since they're our internal implementations
       if (cmd) {
         return { cmd, path: resolvedPath };
+      }
+      // WebAssembly modules run on the host and need no execute bit
+      if (await isWasmFile(ctx.fs, resolvedPath)) {
+        return { script: true, path: resolvedPath };
       }
       // For non-registered commands, check if the file is executable
       const isExecutable = (stat.mode & 0o111) !== 0;
@@ -141,6 +160,10 @@ export async function resolveCommand(
           // Registered commands in system directories work without execute bits
           // (they're our internal implementations with stub files)
           return { cmd, path: fullPath };
+        }
+
+        if (!cmd && (await isWasmFile(ctx.fs, fullPath))) {
+          return { script: true, path: fullPath };
         }
 
         // For non-system directories (or non-registered commands), require executable

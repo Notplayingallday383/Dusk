@@ -92,6 +92,32 @@ test('tfs backend persists stable stat metadata across backend recreation', asyn
   }
 }, 60_000);
 
+test('tfs backend persists chmod modes across recreation, rename and rewrite', async () => {
+  const root = `/chmod-${crypto.randomUUID()}`;
+  const fs = await createTfsBackend();
+  try {
+    await fs.mkdir(root);
+    await fs.writeFile(`${root}/main.wasm`, 'wasm');
+    expect((await fs.stat(`${root}/main.wasm`)).mode).toBeUndefined();
+
+    await fs.chmod!(`${root}/main.wasm`, 0o100755);
+    expect((await fs.stat(`${root}/main.wasm`)).mode).toBe(0o755);
+
+    await fs.rename(`${root}/main.wasm`, `${root}/prog.wasm`);
+    expect((await fs.stat(`${root}/prog.wasm`)).mode).toBe(0o755);
+
+    const recreated = await createTfsBackend();
+    expect((await recreated.stat(`${root}/prog.wasm`)).mode).toBe(0o755);
+
+    await fs.writeFile(`${root}/prog.wasm`, 'rewritten');
+    expect((await fs.stat(`${root}/prog.wasm`)).mode).toBe(0o755);
+
+    await expect(fs.chmod!(`${root}/missing`, 0o755)).rejects.toThrow('ENOENT');
+  } finally {
+    await fs.rm(root, { recursive: true }).catch(() => {});
+  }
+}, 60_000);
+
 test('TFS backends merge sequenced and concurrent metadata updates', async () => {
   const root = `/metadata-concurrency-${crypto.randomUUID()}`;
   const first = await createTfsBackend();

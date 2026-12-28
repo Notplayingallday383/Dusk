@@ -12,6 +12,8 @@ export interface FSStat {
   atimeMs: number;
   ctimeMs: number;
   birthtimeMs: number;
+  // Permission bits (0o7777) when set with chmod; absent when the backend has no stored mode.
+  mode?: number;
 }
 
 export interface FSReadResult { bytes: Uint8Array; bytesRead: number; }
@@ -43,6 +45,8 @@ export interface FSBackend {
   exists(path: string, caller?: FSCaller): Promise<boolean>;
   stat(path: string, caller?: FSCaller): Promise<FSStat>;
   rename(from: string, to: string, caller?: FSCaller): Promise<void>;
+  // Optional: backends without permission storage ignore chmod.
+  chmod?(path: string, mode: number, caller?: FSCaller): Promise<void>;
   subscribe(listener: (event: FSMutation) => void): () => void;
   // fd ops — backend-local handle space; ProcessManager maps per-pid fd -> handle.
   openHandle(path: string, flags: number, caller?: FSCaller): Promise<{ handle: number; size: number; appendOnly: boolean }>;
@@ -179,6 +183,7 @@ interface TfsMetadata {
   atimeMs: number;
   ctimeMs: number;
   birthtimeMs: number;
+  mode?: number;
 }
 
 const TFS_METADATA_PATH = '/.dusk-metadata.json';
@@ -406,6 +411,20 @@ export const createTfsBackend = async (): Promise<FSBackend> => {
         await moveMetadataUnlocked(from, to);
       });
       emit({ type: 'rename', path: to, previousPath: from });
+    },
+    chmod: async (path, mode) => {
+      await withTfsMutationLock(async () => {
+        if (!(await p.exists(path))) throw errWithCode('ENOENT: ' + path, 'ENOENT');
+        await updateMetadataUnlocked((latest) => {
+          const existing = latest.get(path);
+          const now = timestamp(latest);
+          latest.set(path, {
+            ...(existing ?? { mtimeMs: now, atimeMs: now, birthtimeMs: now, ctimeMs: now }),
+            mode: mode & 0o7777,
+            ctimeMs: now,
+          });
+        });
+      });
     },
     subscribe: (listener) => {
       listeners.add(listener);

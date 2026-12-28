@@ -20,6 +20,8 @@ import { createCryptoFuncs } from './crypto-funcs';
 import { createFsFuncs } from './fs-funcs';
 import { formatHostError } from './host-errors';
 import { createLineInput, type LineInput } from './line-input';
+import { classifyExecutable, createExecFormatErrorBinary, resolveExecPath, type ExecutableFormat } from './exec-format';
+import { createWasiStreamingBinary } from './wasi-runner';
 
 const SIGNAL_NUMBERS: Record<string, number> = {
   SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5, SIGABRT: 6, SIGBUS: 7, SIGFPE: 8,
@@ -92,6 +94,13 @@ export interface StreamingHostBinaryContext {
    * process being killed). Reading `stdin` directly while this is in use is undefined.
    */
   readLine(prompt?: string): Promise<string | null>;
+}
+
+interface FileExecution {
+  cmd: string;
+  args: string[];
+  format?: ExecutableFormat;
+  streaming?: StreamingHostBinary;
 }
 
 export interface StreamingHostProcess {
@@ -1149,6 +1158,8 @@ export class ProcessManager {
     // Fold JSH-wrapper spawns into a direct dsh -c invocation before we
     // allocate a pid or a worker. See maybeElideJshWrapper for rationale.
     ({ cmd, args } = this.maybeElideJshWrapper(cmd, args));
+    const fileExecution = await this.prepareFileExecution(cmd, args, options);
+    ({ cmd, args } = fileExecution);
     const pid = this.nextPid++;
     const stdinBytes = normalizeStdin(options.stdin);
     let outputBytes = 0;
@@ -1250,7 +1261,7 @@ export class ProcessManager {
       drainStderrHostWrites();
     });
 
-    const streamingHostBinary = this.streamingHostBinaries.get(cmd);
+    const streamingHostBinary = this.streamingHostBinaries.get(cmd) ?? fileExecution.streaming;
     if (streamingHostBinary) {
       let stdinController!: ReadableStreamDefaultController<Uint8Array>;
       let stdinClosed = false;
@@ -1493,7 +1504,7 @@ export class ProcessManager {
     const engine = await this.engineFactory(pid, funcs);
     dispatchHolder.dispatch = engine.dispatch;
     this.trackEngine(pid, engine);
-    const entryJs = await this.buildEntry(cmd, args, options.env ?? {}, options.cwd ?? '/');
+    const entryJs = await this.buildEntry(cmd, args, options.env ?? {}, options.cwd ?? '/', fileExecution.format);
 
     const exitPromise = (async (): Promise<number> => {
       void engine.run(entryJs);
@@ -1571,6 +1582,8 @@ export class ProcessManager {
     ({ cmd, args } = this.resolveAlias(cmd, args));
     const hostBinary = this.hostBinaries.get(cmd);
     if (!hostBinary) ({ cmd, args } = this.maybeElideJshWrapper(cmd, args));
+    const fileExecution = hostBinary ? undefined : await this.prepareFileExecution(cmd, args, options);
+    if (fileExecution) ({ cmd, args } = fileExecution);
     if (hostBinary) {
       const context: HostBinaryContext = {
         args,
@@ -1588,7 +1601,7 @@ export class ProcessManager {
         stderr: toBytes(result.stderr),
       };
     }
-    const streamingHostBinary = this.streamingHostBinaries.get(cmd);
+    const streamingHostBinary = this.streamingHostBinaries.get(cmd) ?? fileExecution?.streaming;
     if (streamingHostBinary) {
       // Run it to completion with stdin supplied up front and closed, the
       // way spawnSync runs everything else.
@@ -1686,7 +1699,7 @@ export class ProcessManager {
     const engine = await this.engineFactory(pid, funcs);
     dispatchHolder.dispatch = engine.dispatch;
     this.trackEngine(pid, engine);
-    const entryJs = await this.buildEntry(cmd, args, options.env ?? {}, options.cwd ?? '/');
+    const entryJs = await this.buildEntry(cmd, args, options.env ?? {}, options.cwd ?? '/', fileExecution?.format);
 
     // register a minimal ProcessRecord for spawnSync so process.bootstrap works
     const env = new Map<string, string>(Object.entries(options.env ?? {}));
@@ -2647,7 +2660,52 @@ export class ProcessManager {
     return { ...processFuncs, ...cryptoFuncs, ...netFuncs, ...fsFuncs, ...this.dnsFuncs };
   }
 
-  private async buildEntry(cmd: string, args: string[], env: Record<string, string>, cwd: string): Promise<string> {
+  // Dispatches a filesystem executable on its magic bytes before any engine is
+  // created. Registered binaries are returned untouched. WASI modules and
+  // native binaries come back as a streaming binary; everything else is
+  // passed on with its format so buildEntry can choose the JS or shell path.
+  private async prepareFileExecution(cmd: string, args: string[], options: SpawnOptions): Promise<FileExecution> {
+    if (this.hasBinary(cmd) || this.hostBinaries.has(cmd) || this.streamingHostBinaries.has(cmd)) return { cmd, args };
+    const path = await this.locateExecutable(cmd, options);
+    if (path === undefined) return { cmd, args };
+    let bytes: Uint8Array;
+    try {
+      bytes = await this.fs.readFileBytes(path);
+    } catch {
+      return { cmd, args };
+    }
+    const format = classifyExecutable(bytes, path);
+    switch (format) {
+      case 'wasm':
+        return { cmd, args, format, streaming: createWasiStreamingBinary({ name: cmd, wasm: bytes, fs: this.fs }) };
+      case 'native':
+        return { cmd, args, format, streaming: createExecFormatErrorBinary(cmd) };
+      default:
+        return { cmd: cmd.includes('/') ? cmd : path, args, format };
+    }
+  }
+
+  // Extensionless text runs as JavaScript when it compiles. Only a compile-time
+  // SyntaxError hands the file to dsh, the way ENOEXEC falls back to the shell.
+  // Runtime errors in a JS file are not retried.
+  private buildScriptFileBody(cmd: string, args: string[], cwd: string): string {
+    return `let __duskFn = null; try { __duskFn = new Function(__fs.readFile(${JSON.stringify(cmd)})); } catch (__duskErr) { if (!(__duskErr instanceof SyntaxError)) throw __duskErr; }\n` +
+      `if (__duskFn) __duskFn(); else { const __duskRun = require('node:child_process').spawnSync('/bin/dsh', ${JSON.stringify([cmd, ...args])}, { cwd: ${JSON.stringify(cwd)} }); if (__duskRun.stdout && __duskRun.stdout.length) process.stdout.write(__duskRun.stdout); if (__duskRun.stderr && __duskRun.stderr.length) process.stderr.write(__duskRun.stderr); process.exit(__duskRun.status || 0); }`;
+  }
+
+  private async locateExecutable(cmd: string, options: SpawnOptions): Promise<string | undefined> {
+    const cwd = options.cwd ?? '/';
+    const candidates = cmd.includes('/')
+      ? [resolveExecPath(cwd, cmd)]
+      : (options.env?.['PATH'] ?? '/bin').split(':').filter((dir) => dir !== '').map((dir) => resolveExecPath(dir, cmd));
+    for (const candidate of candidates) {
+      const isFile = await this.fs.stat(candidate).then((st) => st.isFile, () => false);
+      if (isFile) return candidate;
+    }
+    return undefined;
+  }
+
+  private async buildEntry(cmd: string, args: string[], env: Record<string, string>, cwd: string, format?: ExecutableFormat): Promise<string> {
     const dpmCli = /^\/bin\/(?:dpm|dpx|npm|npx|pnpm)$/.test(cmd);
     // Bundled DPM CLIs parse Node's executable, script, arguments contract.
     const argv = dpmCli ? ['/bin/node', cmd, ...args] : [cmd, ...args];
@@ -2661,6 +2719,8 @@ export class ProcessManager {
     let body: string;
     if (builtin !== undefined) {
       body = builtin;
+    } else if (format === 'script') {
+      body = this.buildScriptFileBody(cmd, args, cwd);
     } else {
       body = `(new Function(__fs.readFile(${JSON.stringify(cmd)})))();`;
     }

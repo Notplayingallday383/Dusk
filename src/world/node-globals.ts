@@ -41,6 +41,7 @@ export const installNodeGlobals = (): void => {
     exists: (path: string) => call('fs.exists', { path }),
     stat: (path: string) => call('fs.stat', { path }),
     rename: (from: string, to: string) => call('fs.rename', { from, to }),
+    chmod: (path: string, mode: number) => call('fs.chmod', { path, mode }),
     readFileBytes: (path: string): Uint8Array => {
       const value = call('fs.readFileBytes', { path });
       return value instanceof Uint8Array ? value : Uint8Array.from(value as number[]);

@@ -67,6 +67,7 @@ export const createFsFuncs = (ctx: FsFuncContext): FuncTable => {
     'fs.exists': (m, send) => { void (async () => { try { ok(send, await fs.exists(m['path'] as string)); } catch (e) { err(send, e); } })(); },
     'fs.stat': (m, send) => { void (async () => { try { ok(send, await fs.stat(m['path'] as string)); } catch (e) { err(send, e); } })(); },
     'fs.rename': (m, send) => { void (async () => { try { await fs.rename(m['from'] as string, m['to'] as string); ok(send, true); } catch (e) { err(send, e); } })(); },
+    'fs.chmod': (m, send) => { void (async () => { try { if (fs.chmod) await fs.chmod(m['path'] as string, Number(m['mode'])); ok(send, true); } catch (e) { err(send, e); } })(); },
     'fs.symlink': (m, send) => { void (async () => { try { if (!fs.symlink) { err(send, new Error('ENOTSUP: symlink not supported')); return; } await fs.symlink(m['target'] as string, m['path'] as string); ok(send, true); } catch (e) { err(send, e); } })(); },
     'fs.readlink': (m, send) => { void (async () => { try { if (!fs.readlink) { err(send, new Error('EINVAL: readlink not supported')); return; } ok(send, await fs.readlink(m['path'] as string)); } catch (e) { err(send, e); } })(); },
     'fs.lstat': (m, send) => { void (async () => { try { const path = m['path'] as string; if (fs.lstat) { ok(send, await fs.lstat(path)); } else { ok(send, await fs.stat(path)); } } catch (e) { err(send, e); } })(); },

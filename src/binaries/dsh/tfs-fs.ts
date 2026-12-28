@@ -9,7 +9,9 @@
 // - Synthesized: readdirWithFileTypes (readdir+stat), cp recursive (walk+write),
 //   lstat (= stat; TFS has no symlinks), realpath (= resolvePath; ditto),
 //   getAllPaths (walk from /, capped).
-// - No-op: chmod, utimes (TFS has no permissions and manages mtimes internally).
+// - chmod persists the permission bits in the TFS metadata sidecar; stat reports
+//   them, falling back to a path-convention default when none were set.
+// - No-op: utimes (TFS manages mtimes internally).
 // - ENOTSUP: symlink, link, readlink.
 //
 // The strategy prefers "silently degrade" over "hard fail" because typical
@@ -28,8 +30,9 @@ type FsGlobal = {
   mkdir: (path: string, recursive: boolean) => void;
   rm: (path: string, recursive?: boolean) => void;
   exists: (path: string) => boolean;
-  stat: (path: string) => { isFile: boolean; isDirectory: boolean; size: number; mtimeMs: number };
+  stat: (path: string) => { isFile: boolean; isDirectory: boolean; size: number; mtimeMs: number; mode?: number };
   rename: (from: string, to: string) => void;
+  chmod: (path: string, mode: number) => void;
   appendFile: (path: string, data: string) => void;
   readFileBytes: (path: string) => Uint8Array;
   writeFileBytes: (path: string, data: Uint8Array) => void;
@@ -115,7 +118,7 @@ export class TfsFs {
 
   async stat(path: string): Promise<{ isFile: boolean; isDirectory: boolean; isSymbolicLink: boolean; mode: number; size: number; mtime: Date }> {
     const s = this.fs().stat(path);
-    // Mode selection: TFS itself has no permission model, so we synthesize
+    // Mode selection: a mode persisted by chmod wins. Otherwise we synthesize
     // POSIX-ish modes from path convention. Files under /bin/ and /usr/bin/
     // are executable (0o755) — they're binary stubs backed by the synthetic
     // /bin layout backend, and just-bash's PATH resolver requires an
@@ -126,7 +129,8 @@ export class TfsFs {
     const isBinDir = path === '/bin' || path.startsWith('/bin/') ||
                       path === '/usr/bin' || path.startsWith('/usr/bin/') ||
                       /\/node_modules\/\.bin\/[^/]+$/.test(path);
-    const mode = s.isDirectory ? 0o755 : (isBinDir ? 0o755 : 0o644);
+    const fallbackMode = s.isDirectory ? 0o755 : (isBinDir ? 0o755 : 0o644);
+    const mode = typeof s.mode === 'number' ? s.mode & 0o7777 : fallbackMode;
     return {
       isFile: !!s.isFile,
       isDirectory: !!s.isDirectory,
@@ -196,6 +200,7 @@ export class TfsFs {
       }
     } else {
       fs.writeFileBytes(dest, fs.readFileBytes(src));
+      if (typeof st.mode === 'number') fs.chmod(dest, st.mode & 0o7777);
     }
   }
 
@@ -216,7 +221,9 @@ export class TfsFs {
   }
 
   // --- attributes (no-op for TFS; commands often set these for effect) --
-  async chmod(_path: string, _mode: number): Promise<void> { /* TFS has no permissions */ }
+  async chmod(path: string, mode: number): Promise<void> {
+    this.fs().chmod(jbResolvePath('/', path), mode & 0o7777);
+  }
   async utimes(_path: string, _atime: Date, _mtime: Date): Promise<void> { /* TFS has no mtimes */ }
 
   // --- symlinks / hardlinks (unsupported) ------------------------------
