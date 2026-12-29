@@ -23,6 +23,8 @@ const FDFLAG_APPEND = 0x1;
 const WHENCE_SET = 0;
 const WHENCE_CUR = 1;
 const ALL_RIGHTS = 0xffffffffffffffffn;
+const RIGHT_FD_READ = 1n << 1n;
+const RIGHT_FD_WRITE = 1n << 6n;
 const PREOPEN_ROOT = 3;
 const PREOPEN_CWD = 4;
 const EXIT_KILLED = 137;
@@ -77,7 +79,7 @@ const concat = (chunks: Uint8Array[]): Uint8Array => {
 const runWasiCommand = async (
   command: WasiCommand,
   ctx: StreamingHostBinaryContext,
-  stdin: ReadableStreamDefaultReader<Uint8Array>,
+  stdin: ReadableStreamDefaultReader<Uint8Array> | undefined,
   state: RunState,
 ): Promise<number> => {
   const report = (message: string) => ctx.stderr(encoder.encode(`${command.name}: ${message}\n`));
@@ -163,12 +165,22 @@ const runWasiCommand = async (
     }
   };
 
+  // A terminal delivers one edited line at a time, newline included, so
+  // scanf and getchar see what the user typed. Piped stdin is passed through as bytes.
+  const nextStdinChunk = async (): Promise<Uint8Array | undefined> => {
+    if (ctx.tty) {
+      const line = await ctx.readLine();
+      return line === null ? undefined : encoder.encode(`${line}\n`);
+    }
+    const { value, done } = await stdin!.read();
+    return done || !value ? undefined : value;
+  };
   let stdinPending: Uint8Array<ArrayBufferLike> = new Uint8Array(0);
   const readStdin = async (max: number): Promise<Uint8Array> => {
-    if (stdinPending.byteLength === 0) {
-      const { value, done } = await stdin.read();
-      if (done || !value) return new Uint8Array(0);
-      stdinPending = value;
+    while (stdinPending.byteLength === 0) {
+      const chunk = await nextStdinChunk();
+      if (!chunk) return new Uint8Array(0);
+      stdinPending = chunk;
     }
     const chunk = stdinPending.subarray(0, max);
     stdinPending = stdinPending.subarray(chunk.byteLength);
@@ -290,8 +302,14 @@ const runWasiCommand = async (
         : entry.kind === 'file' ? FILETYPE.REGULAR_FILE : FILETYPE.CHARACTER_DEVICE;
       put8(out, filetype);
       view().setUint16(out + 2, entry.kind === 'file' && entry.append ? FDFLAG_APPEND : 0, true);
-      put64(out + 8, ALL_RIGHTS);
-      put64(out + 16, ALL_RIGHTS);
+      // wasi-libc's isatty only accepts a character device without seek/tell
+      // rights. Without that, stdout is fully buffered and prompts without a
+      // newline stay hidden until the program exits.
+      const stdioRights = entry.kind === 'stdin' ? RIGHT_FD_READ
+        : entry.kind === 'stdout' || entry.kind === 'stderr' ? RIGHT_FD_WRITE : ALL_RIGHTS;
+      const inheriting = entry.kind === 'file' || entry.kind === 'dir' ? ALL_RIGHTS : 0n;
+      put64(out + 8, stdioRights);
+      put64(out + 16, inheriting);
       return ERRNO.SUCCESS;
     },
     fd_fdstat_set_flags: async (fd: number) => (fds.has(fd) ? ERRNO.SUCCESS : ERRNO.BADF),
@@ -442,14 +460,15 @@ const runWasiCommand = async (
 };
 
 export const createWasiStreamingBinary = (command: WasiCommand): StreamingHostBinary => (ctx) => {
-  const stdin = ctx.stdin.getReader();
+  // A terminal stdin is read through ctx.readLine, which takes its own reader.
+  const stdin = ctx.tty ? undefined : ctx.stdin.getReader();
   const state: RunState = { killed: false };
   const exit = runWasiCommand(command, ctx, stdin, state);
   return {
     exit,
     kill: () => {
       state.killed = true;
-      void stdin.cancel().catch(() => {});
+      void stdin?.cancel().catch(() => {});
     },
   };
 };

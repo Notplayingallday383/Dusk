@@ -15,7 +15,7 @@ import type {
 } from "../ast/types.js";
 import { Parser } from "../parser/parser.js";
 import type { ParseException } from "../parser/types.js";
-import type { ExecResult } from "../types.js";
+import type { ExecResult, TerminalAccess } from "../types.js";
 import {
   BreakError,
   ContinueError,
@@ -360,6 +360,64 @@ const spawnOnHost = (
   );
 };
 
+type AttachedChild = {
+  pid?: number;
+  stdin: { write(data: Uint8Array): boolean; end(): void };
+  stdout: { on(event: 'data', cb: (data?: Uint8Array) => void): void };
+  stderr: { on(event: 'data', cb: (data?: Uint8Array) => void): void };
+  exit: Promise<number>;
+};
+
+// Runs a WASI command attached to the terminal, as external-command.ts does for
+// dsh's own binaries. Keys go to its stdin, which the host line-edits, and its
+// output is written as it arrives.
+const runAttachedWasm = async (
+  ctx: InterpreterContext,
+  terminal: TerminalAccess,
+  spawn: (command: string, args: string[], options: Record<string, unknown>) => AttachedChild,
+  scriptPath: string,
+  args: string[],
+): Promise<ExecResult> => {
+  const ipc = (globalThis as { ipc?: { send: (m: unknown) => unknown } }).ipc!;
+  const env: Record<string, string> = {};
+  for (const [k, v] of ctx.state.env.entries()) env[k] = String(v);
+  const child = spawn(scriptPath, args, { cwd: ctx.state.cwd, env, tty: true });
+  const onAbort = (): void => {
+    if (child.pid !== undefined) ipc.send({ f: "process.kill", pid: child.pid, signal: "SIGINT" });
+  };
+  ctx.state.signal?.addEventListener("abort", onAbort, { once: true });
+  const encoder = new TextEncoder();
+  const out = new TextDecoder();
+  const err = new TextDecoder();
+  child.stdout.on("data", (data) => { if (data) terminal.write(out.decode(data, { stream: true })); });
+  child.stderr.on("data", (data) => { if (data) terminal.write(err.decode(data, { stream: true })); });
+  let running = true;
+  terminal.setRaw(true);
+  const pump = (async () => {
+    while (running) {
+      const key = await terminal.pollKey(50);
+      if (!running) break;
+      if (key === null) {
+        try { child.stdin.end(); } catch { /* the child has already exited */ }
+        break;
+      }
+      if (key === undefined) continue;
+      try {
+        child.stdin.write(encoder.encode(key));
+      } catch {
+        // Ctrl-C has already signalled the child, which is gone (ESRCH).
+        break;
+      }
+    }
+  })();
+  const code = await child.exit.finally(() => terminal.setRaw(false));
+  ctx.state.signal?.removeEventListener("abort", onAbort);
+  running = false;
+  await pump;
+  terminal.write(out.decode() + err.decode());
+  return result("", "", code);
+};
+
 export async function executeUserScript(
   ctx: InterpreterContext,
   scriptPath: string,
@@ -370,8 +428,16 @@ export async function executeUserScript(
   // WebAssembly modules are WASI commands run by the host. They need no
   // execute bit, so this check happens before the script is read as text.
   if (await isWasmFile(ctx.fs, scriptPath)) {
-    const g = globalThis as { ipc?: { send: (m: unknown) => { value?: unknown; error?: string } } };
+    const g = globalThis as { ipc?: { send: (m: unknown) => { value?: unknown; error?: string } }; require?: (id: string) => unknown };
     if (!g.ipc) return failure(`bash: ${scriptPath}: cannot execute binary file\n`, 126);
+    // Same terminal rule as builtin commands: only a command whose output is not captured.
+    const terminal = ctx.terminal && ctx.terminalDepth !== undefined && (ctx.captureDepth ?? 0) === ctx.terminalDepth
+      ? ctx.terminal
+      : undefined;
+    if (terminal && stdin.length === 0) {
+      const spawn = (g.require?.("child_process") as { spawn?: (command: string, args: string[], options: Record<string, unknown>) => AttachedChild } | undefined)?.spawn;
+      if (spawn) return runAttachedWasm(ctx, terminal, spawn, scriptPath, args);
+    }
     return spawnOnHost(g.ipc, ctx, scriptPath, args, stdin);
   }
 

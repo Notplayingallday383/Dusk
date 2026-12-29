@@ -58,6 +58,8 @@ export interface SpawnOptions {
   cwd?: string;
   stdin?: Uint8Array | number[] | string;
   pty?: boolean | { cols?: number; rows?: number };
+  /** Stdin is an attached terminal: streaming binaries read it with readLine. */
+  tty?: boolean;
 }
 
 export interface SpawnSyncResult {
@@ -88,6 +90,11 @@ export interface StreamingHostBinaryContext {
   stdin: ReadableStream<Uint8Array>;
   stdout(chunk: Uint8Array): Promise<void>;
   stderr(chunk: Uint8Array): Promise<void>;
+  /**
+   * True when stdin is an attached terminal. Then input is read through readLine,
+   * which echoes and edits, and `stdin` is not read directly (it is not locked).
+   */
+  tty: boolean;
   /**
    * Ask the attached terminal for one line. Typed keys come from `stdin` and are
    * echoed to stdout; resolves on Enter, or null when input ends (Ctrl-D or the
@@ -1364,6 +1371,7 @@ export class ProcessManager {
         stdin,
         stdout: (chunk) => trackHostWrite(writeStdout(chunk)),
         stderr: (chunk) => trackHostWrite(writeStderr(chunk)),
+        tty: options.tty === true,
         readLine: (prompt = '') => {
           lineInput ??= createLineInput(stdin, (text) => trackHostWrite(writeStdout(textEncoder.encode(text))));
           return lineInput.readLine(prompt);
@@ -1630,6 +1638,7 @@ export class ProcessManager {
           stdin,
           stdout: async (chunk) => { stdout.push(chunk.slice()); },
           stderr: async (chunk) => { stderr.push(chunk.slice()); },
+          tty: false,
           readLine: (prompt = '') => {
             lineInput ??= createLineInput(stdin, async (text) => { stdout.push(textEncoder.encode(text)); });
             return lineInput.readLine(prompt);

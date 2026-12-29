@@ -376,3 +376,110 @@ test('dsh interactive: python3 input() prompts the terminal and receives the typ
   expect(await j.waitFor('after-python')).toBe(true);
   await j.cleanup();
 }, 180_000);
+
+const wasmEncoder = new TextEncoder();
+const uleb = (value: number): number[] => {
+  const out: number[] = [];
+  let rest = value;
+  do {
+    let byte = rest & 0x7f;
+    rest >>>= 7;
+    if (rest !== 0) byte |= 0x80;
+    out.push(byte);
+  } while (rest !== 0);
+  return out;
+};
+const wasmName = (value: string): number[] => [...uleb(value.length), ...wasmEncoder.encode(value)];
+const wasmVec = (items: number[][]): number[] => [...uleb(items.length), ...items.flat()];
+const wasmSection = (id: number, body: number[]): number[] => [id, ...uleb(body.length), ...body];
+
+// A minimal WASI command: `body` is the code of _start and `data` is placed at address 8.
+const wasiCommand = (imports: { name: string; type: number }[], body: number[], data: number[] = []): Uint8Array => {
+  const types = wasmVec([
+    [0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f],
+    [0x60, 1, 0x7f, 0],
+    [0x60, 0, 0],
+  ]);
+  const importSection = wasmVec(imports.map((imp) => [...wasmName('wasi_snapshot_preview1'), ...wasmName(imp.name), 0x00, imp.type]));
+  const functions = wasmVec([[2]]);
+  const memory = wasmVec([[0x00, 1]]);
+  const exportsSection = wasmVec([
+    [...wasmName('memory'), 0x02, 0x00],
+    [...wasmName('_start'), 0x00, imports.length],
+  ]);
+  const code = wasmVec([[...uleb(body.length + 2), 0x00, ...body, 0x0b]]);
+  const dataSection = wasmVec([[0x00, 0x41, 0x08, 0x0b, ...uleb(data.length), ...data]]);
+  return new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...wasmSection(1, types),
+    ...wasmSection(2, importSection),
+    ...wasmSection(3, functions),
+    ...wasmSection(5, memory),
+    ...wasmSection(7, exportsSection),
+    ...wasmSection(10, code),
+    ...wasmSection(11, dataSection),
+  ]);
+};
+
+const exitWasm = (): Uint8Array => wasiCommand([{ name: 'proc_exit', type: 1 }], [0x41, 0x00, 0x10, 0x00]);
+
+// Writes "name? " (data at 8), reads one line into 0x80, echoes it back, exits 0.
+const promptWasm = (): Uint8Array => {
+  const prompt = wasmEncoder.encode('name? ');
+  const body = [
+    0x41, 0x00, 0x41, 0x08, 0x36, 0x02, 0x00,
+    0x41, 0x04, 0x41, prompt.byteLength, 0x36, 0x02, 0x00,
+    0x41, 0x01, 0x41, 0x00, 0x41, 0x01, 0x41, 0x30, 0x10, 0x01, 0x1a,
+    0x41, 0xc0, 0x00, 0x41, 0x80, 0x01, 0x36, 0x02, 0x00,
+    0x41, 0xc4, 0x00, 0x41, 0x20, 0x36, 0x02, 0x00,
+    0x41, 0x00, 0x41, 0xc0, 0x00, 0x41, 0x01, 0x41, 0x30, 0x10, 0x00, 0x1a,
+    0x41, 0xc4, 0x00, 0x41, 0x30, 0x28, 0x02, 0x00, 0x36, 0x02, 0x00,
+    0x41, 0x01, 0x41, 0xc0, 0x00, 0x41, 0x01, 0x41, 0x30, 0x10, 0x01, 0x1a,
+    0x41, 0x00, 0x10, 0x02,
+  ];
+  return wasiCommand(
+    [{ name: 'fd_read', type: 0 }, { name: 'fd_write', type: 0 }, { name: 'proc_exit', type: 1 }],
+    body,
+    [...prompt],
+  );
+};
+
+const setupWorkDir = (bytes: Uint8Array, file: string) => async (fs: FSBackend): Promise<void> => {
+  await fs.mkdir('/work', { recursive: true });
+  await fs.writeFileBytes(`/work/${file}`, bytes);
+};
+
+test('dsh interactive: an attached wasm that exits at once returns its status without an ESRCH error', async () => {
+  const j = await startJsh({ cwd: '/work', setup: setupWorkDir(exitWasm(), 'exit.wasm') });
+  await j.waitFor(PROMPT);
+  await j.send('./exit.wasm; echo status-$((40+2))');
+  expect(await j.waitFor('status-42', 10_000)).toBe(true);
+  expect(j.stdoutBuf()).not.toContain('ESRCH');
+  await j.cleanup();
+}, 60_000);
+
+test('dsh interactive: an attached wasm prints a prompt and reads the typed line', async () => {
+  const j = await startJsh({ cwd: '/work', setup: setupWorkDir(promptWasm(), 'prompt.wasm') });
+  await j.waitFor(PROMPT);
+  await j.send('./prompt.wasm; echo status-$((40+2))');
+  expect(await j.waitFor('name? ', 10_000)).toBe(true);
+  await j.sh.stdin.write(wasmEncoder.encode('bob\r'));
+  expect(await j.waitFor('status-42', 10_000)).toBe(true);
+  expect(j.stdoutBuf()).toContain('name? bob');
+  expect(j.stdoutBuf()).not.toContain('ESRCH');
+  await j.cleanup();
+}, 60_000);
+
+test('dsh interactive: ^C at an attached wasm waiting for input does not report ESRCH', async () => {
+  const j = await startJsh({ cwd: '/work', setup: setupWorkDir(promptWasm(), 'prompt.wasm') });
+  await j.waitFor(PROMPT);
+  await j.send('./prompt.wasm; echo status-$((40+2))');
+  expect(await j.waitFor('name? ', 10_000)).toBe(true);
+  await j.sh.stdin.write(wasmEncoder.encode('\x03'));
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+  expect(j.stdoutBuf()).not.toContain('ESRCH');
+  await j.send('echo back-$((40+2))');
+  expect(await j.waitFor('back-42', 10_000)).toBe(true);
+  expect(j.stdoutBuf()).not.toContain('ESRCH');
+  await j.cleanup();
+}, 60_000);

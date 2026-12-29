@@ -78,10 +78,16 @@ const runAttached = async (binary: string, args: string[], ctx: CommandContext, 
       const key = await terminal.pollKey(50);
       if (!running) break;
       if (key === null) {
-        child.stdin.end();
+        try { child.stdin.end(); } catch { /* the child has already exited */ }
         break;
       }
-      if (key !== undefined) child.stdin.write(encoder.encode(key));
+      if (key === undefined) continue;
+      try {
+        child.stdin.write(encoder.encode(key));
+      } catch {
+        // Ctrl-C has already signalled the child, which is gone (ESRCH).
+        break;
+      }
     }
   })();
   const code = await child.exit.finally(() => terminal.setRaw(false));

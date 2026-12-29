@@ -1,6 +1,7 @@
 import { test, expect } from 'vitest';
 import { ProcessManager } from '../src/host/process-manager';
 import { createMemoryBackend } from '../src/host/fs-backend';
+import { createWasiStreamingBinary } from '../src/host/wasi-runner';
 
 const encoder = new TextEncoder();
 const uleb = (value: number): number[] => {
@@ -80,6 +81,26 @@ const echoWasi = (): Uint8Array => {
   );
 };
 
+// Copies the 24-byte fdstat of stdin and stdout to stdout: callers can check
+// that wasi-libc's isatty sees character devices without seek/tell rights,
+// which is what keeps stdout line buffered instead of fully buffered.
+const fdstatWasi = (): Uint8Array => {
+  const body = [
+    // fd_fdstat_get(0, 0); drop (type 0 has four i32 params, so two are unused)
+    0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0x10, 0x00, 0x1a,
+    // fd_fdstat_get(1, 24); drop
+    0x41, 0x01, 0x41, 0x18, 0x41, 0x00, 0x41, 0x00, 0x10, 0x00, 0x1a,
+    0x41, 0x30, 0x41, 0x00, 0x36, 0x02, 0x00, // iovec.buf = 0
+    0x41, 0x34, 0x41, 0x30, 0x36, 0x02, 0x00, // iovec.len = 48
+    0x41, 0x01, 0x41, 0x30, 0x41, 0x01, 0x41, 0x38, 0x10, 0x01, 0x1a, // fd_write(1, 0x30, 1, 0x38); drop
+    0x41, 0x00, 0x10, 0x02, // proc_exit(0)
+  ];
+  return wasiCommand(
+    [{ name: 'fd_fdstat_get', type: 0 }, { name: 'fd_write', type: 0 }, { name: 'proc_exit', type: 1 }],
+    body,
+  );
+};
+
 const collect = async (stream: ReadableStream<Uint8Array>): Promise<string> => {
   const reader = stream.getReader();
   const chunks: Uint8Array[] = [];
@@ -123,6 +144,76 @@ test('ProcessManager feeds process stdin into a WASI command', async () => {
   const [stdout, code] = await Promise.all([collect(proc.stdout), proc.exit]);
   expect(stdout).toBe('ping');
   expect(code).toBe(0);
+}, 60_000);
+
+test('a WASI command on a terminal reads fd 0 one edited line at a time', async () => {
+  const out: string[] = [];
+  const lines: (string | null)[] = ['ping'];
+  const binary = createWasiStreamingBinary({ name: './echo.wasm', wasm: echoWasi(), fs: createMemoryBackend() });
+  const proc = await binary({
+    args: [], cwd: '/', env: {},
+    stdin: new ReadableStream<Uint8Array>(),
+    stdout: async (chunk) => { out.push(new TextDecoder().decode(chunk)); },
+    stderr: async () => {},
+    tty: true,
+    readLine: async () => lines.shift() ?? null,
+  });
+  expect(await proc.exit).toBe(0);
+  expect(out.join('')).toBe('ping\n');
+});
+
+test('a WASI command on a terminal sees end of input as zero bytes', async () => {
+  const out: string[] = [];
+  const binary = createWasiStreamingBinary({ name: './echo.wasm', wasm: echoWasi(), fs: createMemoryBackend() });
+  const proc = await binary({
+    args: [], cwd: '/', env: {},
+    stdin: new ReadableStream<Uint8Array>(),
+    stdout: async (chunk) => { out.push(new TextDecoder().decode(chunk)); },
+    stderr: async () => {},
+    tty: true,
+    readLine: async () => null,
+  });
+  expect(await proc.exit).toBe(0);
+  expect(out.join('')).toBe('');
+});
+
+test('ProcessManager gives a terminal WASI command echoed line input', async () => {
+  const backend = createMemoryBackend();
+  await backend.writeFileBytes('/echo.wasm', echoWasi());
+  const pm = new ProcessManager(backend);
+  const proc = await pm.spawn('./echo.wasm', [], { cwd: '/', tty: true });
+  await proc.stdin.write(encoder.encode('ping\r'));
+  const [stdout, code] = await Promise.all([collect(proc.stdout), proc.exit]);
+  expect(stdout).toBe('ping\r\nping\n');
+  expect(code).toBe(0);
+}, 60_000);
+
+test('WASI stdin/stdout look like terminals to wasi-libc (character devices without seek/tell rights)', async () => {
+  const backend = createMemoryBackend();
+  await backend.writeFileBytes('/stat.wasm', fdstatWasi());
+  const pm = new ProcessManager(backend);
+  const proc = await pm.spawn('./stat.wasm', [], { cwd: '/' });
+  const [stdout, code] = await Promise.all([collect(proc.stdout), proc.exit]);
+  expect(code).toBe(0);
+  const bytes = encoder.encode(stdout);
+  expect(bytes).toHaveLength(48);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  // struct fdstat: u8 filetype, u16 flags @2, u64 rights_base @8, u64 inheriting @16
+  expect(view.getUint8(0)).toBe(2); // CHARACTER_DEVICE
+  expect(view.getBigUint64(8, true)).toBe(1n << 1n); // FD_READ, no FD_SEEK/FD_TELL
+  expect(view.getBigUint64(16, true)).toBe(0n);
+  expect(view.getUint8(24)).toBe(2); // CHARACTER_DEVICE
+  expect(view.getBigUint64(32, true)).toBe(1n << 6n); // FD_WRITE, no FD_SEEK/FD_TELL
+  expect(view.getBigUint64(40, true)).toBe(0n);
+});
+
+test('ProcessManager stops a terminal WASI command blocked on input when interrupted', async () => {
+  const backend = createMemoryBackend();
+  await backend.writeFileBytes('/echo.wasm', echoWasi());
+  const pm = new ProcessManager(backend);
+  const proc = await pm.spawn('./echo.wasm', [], { cwd: '/', tty: true });
+  pm._deliverSignal(proc.pid, 'SIGINT');
+  expect(await proc.exit).toBe(137);
 }, 60_000);
 
 test('ProcessManager reports a WASM module without _start as not a WASI command', async () => {

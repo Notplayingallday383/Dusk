@@ -84,6 +84,109 @@ test('executeUserScript hands a wasm file to the host spawn path with args and c
   });
 });
 
+test('a wasm file run from a terminal gets its keys and streams its output back', async () => {
+  const fs = makeFs({ '/work/prog.wasm': { bytes: wasmBytes, mode: 0o644 } });
+  const ctx = makeCtx(fs, '/work');
+  const keys: (string | null | undefined)[] = ['1', undefined, null];
+  const typed: string[] = [];
+  const spawned: { command: string; args: string[]; options: Record<string, unknown> }[] = [];
+  const written: string[] = [];
+  let finish!: (code: number) => void;
+  const child = {
+    pid: 7,
+    stdin: {
+      write: (data: Uint8Array) => {
+        typed.push(new TextDecoder().decode(data));
+        for (const cb of stdoutCbs) cb(encoder.encode('sum='));
+        return true;
+      },
+      end: () => finish(3),
+    },
+    stdout: { on: (_: string, cb: (data?: Uint8Array) => void) => { stdoutCbs.push(cb); } },
+    stderr: { on: () => {} },
+    exit: new Promise<number>((resolve) => { finish = resolve; }),
+  };
+  const stdoutCbs: ((data?: Uint8Array) => void)[] = [];
+  (globalThis as { require?: unknown }).require = (id: string) => (id === 'child_process'
+    ? { spawn: (command: string, args: string[], options: Record<string, unknown>) => { spawned.push({ command, args, options }); return child; } }
+    : undefined);
+  Object.assign(ctx, {
+    terminal: {
+      columns: () => 80,
+      rows: () => 24,
+      write: (data: string) => { written.push(data); },
+      readKey: async () => '',
+      pollKey: async () => keys.shift(),
+      setRaw: () => {},
+    },
+    terminalDepth: 0,
+    captureDepth: 0,
+  });
+  try {
+    const res = await executeUserScript(ctx, '/work/prog.wasm', ['a'], '', async () => ({ stdout: '', stderr: '', exitCode: 0 }));
+    expect(res.exitCode).toBe(3);
+    expect(spawned).toEqual([{ command: '/work/prog.wasm', args: ['a'], options: expect.objectContaining({ cwd: '/work', tty: true }) }]);
+    expect(typed).toEqual(['1']);
+    expect(written.join('')).toBe('sum=');
+    expect(calls).toHaveLength(0);
+  } finally {
+    delete (globalThis as { require?: unknown }).require;
+  }
+});
+
+test('an attached wasm that is interrupted and then gets a key does not throw ESRCH', async () => {
+  const fs = makeFs({ '/work/prog.wasm': { bytes: wasmBytes, mode: 0o644 } });
+  const ctx = makeCtx(fs, '/work');
+  let exited = false;
+  let finish!: (code: number) => void;
+  const child = {
+    pid: 9,
+    stdin: {
+      write: () => { if (exited) throw new Error('ESRCH: no such child process'); return true; },
+      end: () => { if (exited) throw new Error('ESRCH: no such child process'); },
+    },
+    stdout: { on: () => {} },
+    stderr: { on: () => {} },
+    exit: new Promise<number>((resolve) => { finish = (code) => { exited = true; resolve(code); }; }),
+  };
+  (globalThis as { require?: unknown }).require = (id: string) => (id === 'child_process'
+    ? { spawn: () => child }
+    : undefined);
+  Object.assign(ctx, {
+    terminal: {
+      columns: () => 80,
+      rows: () => 24,
+      write: () => {},
+      readKey: async () => '',
+      pollKey: async () => { finish(137); return '\x03'; },
+      setRaw: () => {},
+    },
+    terminalDepth: 0,
+    captureDepth: 0,
+  });
+  try {
+    const res = await executeUserScript(ctx, '/work/prog.wasm', [], '', async () => ({ stdout: '', stderr: '', exitCode: 0 }));
+    expect(res.exitCode).toBe(137);
+  } finally {
+    delete (globalThis as { require?: unknown }).require;
+  }
+});
+
+test('a wasm file with piped stdin keeps the buffered path even at a terminal', async () => {
+  const fs = makeFs({ '/work/prog.wasm': { bytes: wasmBytes, mode: 0o644 } });
+  const ctx = makeCtx(fs, '/work');
+  Object.assign(ctx, { terminal: { columns: () => 80, rows: () => 24, write: () => {}, readKey: async () => '', pollKey: async () => null, setRaw: () => {} }, terminalDepth: 0, captureDepth: 0 });
+  (globalThis as { require?: unknown }).require = () => { throw new Error('child_process must not be used'); };
+  try {
+    const res = await executeUserScript(ctx, '/work/prog.wasm', [], 'piped\n', async () => ({ stdout: '', stderr: '', exitCode: 0 }));
+    expect(res.stdout).toBe('wasm ran\n');
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.options).toMatchObject({ stdin: expect.any(Array) });
+  } finally {
+    delete (globalThis as { require?: unknown }).require;
+  }
+});
+
 test('a non-executable shell script is still Permission denied', async () => {
   const fs = makeFs({ '/work/run.sh': { bytes: encoder.encode('echo should-not-run\n'), mode: 0o644 } });
   const ctx = makeCtx(fs, '/work');
