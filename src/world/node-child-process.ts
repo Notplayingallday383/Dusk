@@ -51,6 +51,20 @@ const makeBuffer = (u8: Uint8Array): BufferLike => {
   return u8 as BufferLike;
 };
 
+const bytesOf = (value: unknown): Uint8Array => {
+  if (value instanceof Uint8Array) return value;
+  if (Array.isArray(value)) return Uint8Array.from(value as number[]);
+  if (value && typeof value === 'object') return Uint8Array.from(Object.values(value as Record<string, number>));
+  return new Uint8Array(0);
+};
+
+const outputOf = (value: unknown, options: Record<string, unknown>): unknown => {
+  const bytes = bytesOf(value);
+  const encoding = options['encoding'];
+  if (typeof encoding === 'string' && encoding !== 'buffer') return decodeUtf8(bytes);
+  return makeBuffer(bytes);
+};
+
 const decodeUtf8 = (bytes: Uint8Array): string => {
   let s = '';
   let i = 0;
@@ -383,9 +397,9 @@ export const nodeChildProcess: Record<string, unknown> = {
   },
 
   execSync: (command: string, options: Record<string, unknown> = {}): Uint8Array => {
-    const result = call('process.spawnSync', { command: '/bin/sh', args: ['-c', command], options: normalizeStdinOption(options) }) as { stdout: number[]; stderr: number[]; status: number };
-    const stdout = makeBuffer(new Uint8Array(result.stdout));
-    const stderr = makeBuffer(new Uint8Array(result.stderr));
+    const result = call('process.spawnSync', { command: '/bin/sh', args: ['-c', command], options: normalizeStdinOption(options) }) as { stdout: unknown; stderr: unknown; status: number };
+    const stdout = outputOf(result.stdout, options) as Uint8Array;
+    const stderr = outputOf(result.stderr, options) as Uint8Array;
     if (result.status !== 0) {
       const err = new Error(`Command failed: ${command} (exit ${result.status})`) as Error & { status?: number; stdout?: Uint8Array; stderr?: Uint8Array };
       err.status = result.status;
@@ -396,11 +410,11 @@ export const nodeChildProcess: Record<string, unknown> = {
     return stdout;
   },
 
-  spawnSync: (command: string, args: string[] = [], options: Record<string, unknown> = {}): { stdout: Uint8Array; stderr: Uint8Array; status: number } => {
-    const result = call('process.spawnSync', { command, args, options: normalizeStdinOption(options) }) as { stdout: number[]; stderr: number[]; status: number };
+  spawnSync: (command: string, args: string[] = [], options: Record<string, unknown> = {}): { stdout: unknown; stderr: unknown; status: number } => {
+    const result = call('process.spawnSync', { command, args, options: normalizeStdinOption(options) }) as { stdout: unknown; stderr: unknown; status: number };
     return {
-      stdout: makeBuffer(new Uint8Array(result.stdout)),
-      stderr: makeBuffer(new Uint8Array(result.stderr)),
+      stdout: outputOf(result.stdout, options),
+      stderr: outputOf(result.stderr, options),
       status: result.status,
     };
   },
