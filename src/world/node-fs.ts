@@ -65,7 +65,11 @@ const invalidPath = (): never => {
 };
 
 const normalizePath = (path: unknown): string => {
-  if (typeof path === 'string') return path;
+  if (typeof path === 'string') {
+    if (path === '' || path.startsWith('/')) return path;
+    const cwd = (globalThis as { process?: { cwd?: () => string } }).process?.cwd?.() ?? '/';
+    return `${cwd.replace(/\/$/, '')}/${path}`;
+  }
   if (!path || typeof path !== 'object') return invalidPath();
   const url = path as { protocol?: unknown; hostname?: unknown; pathname?: unknown };
   if (url.protocol !== 'file:') {
