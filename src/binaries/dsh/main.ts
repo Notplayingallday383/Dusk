@@ -27,6 +27,7 @@ import { patchCommand } from './commands/patch-command';
 import { lessCommand, moreCommand } from './commands/pager-command';
 import { nanoCommand, viCommand, vimCommand } from './commands/editor-command';
 import { externalCommand, type ExternalCommandOptions } from './commands/external-command';
+import { nodeCommand } from './commands/node-command';
 import { JobManager, PauseGate } from './jobs';
 import { History, KeyReader, LineEditor } from './line-editor';
 import { createCompleter } from './completion';
@@ -854,6 +855,7 @@ export const main = async (): Promise<number> => {
       viCommand,
       vimCommand,
       externalCommand('tsx'),
+      nodeCommand,
     ],
   });
 

@@ -55,6 +55,9 @@ export const main = async (): Promise<number> => {
 
   // Re-shape process.argv to ['node', scriptPath, ...rest]
   const restAfterScript = scriptPath ? args.slice(args.indexOf(scriptPath) + 1) : [];
+  if (scriptPath !== undefined && !scriptPath.startsWith('/')) {
+    scriptPath = resolveFrom(proc?.cwd?.() ?? '/', scriptPath);
+  }
   if (proc) {
     proc.argv = ['node', scriptPath ?? '', ...restAfterScript];
   }
@@ -94,6 +97,16 @@ export const main = async (): Promise<number> => {
   }
 };
 
+const resolveFrom = (cwd: string, target: string): string => {
+  const parts: string[] = [];
+  for (const segment of `${cwd}/${target}`.replace(/\\/g, '/').split('/')) {
+    if (segment === '' || segment === '.') continue;
+    if (segment === '..') parts.pop();
+    else parts.push(segment);
+  }
+  return '/' + parts.join('/');
+};
+
 export const waitForActiveHandles = async (): Promise<void> => {
   while (true) {
     // Let script-scheduled microtasks establish handles before deciding the
@@ -121,10 +134,11 @@ const runScript = async (path: string): Promise<unknown> => {
   }
   // CJS
   let source = fs.readFile(path);
-  // Strip shebang. `#!` is only legal at the very start of a script/module,
-  // not inside the (function(exports, require, module, ...){ ... }) wrapper
-  // we emit below — leaving it in produces a syntax error. Node itself does
-  // the same strip (see Module.prototype._compile in Node core).
+  // Strip a UTF-8 BOM, then the shebang. `#!` is only legal at the very start
+  // of a script/module, not inside the (function(exports, require, module, ...){ ... })
+  // wrapper we emit below — leaving it in produces a syntax error. Node itself
+  // does the same (see Module.prototype._compile in Node core).
+  if (source.charCodeAt(0) === 0xfeff) source = source.slice(1);
   if (source.startsWith('#!')) {
     const nl = source.indexOf('\n');
     source = nl === -1 ? '' : source.slice(nl + 1);
@@ -133,7 +147,15 @@ const runScript = async (path: string): Promise<unknown> => {
   const req = (globalThis as Record<string, unknown>)['require'] as ((m: string) => unknown) | undefined;
   if (!req) throw new Error('require unavailable');
   const module = { exports: {} as unknown };
-  const fn = (0, eval)('(function(exports, require, module, __filename, __dirname){' + source + '\n})') as (e: unknown, r: unknown, m: unknown, fn: string, dn: string) => unknown;
+  let fn: (e: unknown, r: unknown, m: unknown, fn: string, dn: string) => unknown;
+  try {
+    fn = (0, eval)('(function(exports, require, module, __filename, __dirname){' + source + '\n})');
+  } catch (error) {
+    // Like Node's syntax detection: ESM syntax in a CJS-looking file re-runs as ESM.
+    const imp = (globalThis as Record<string, unknown>)['__import__'] as ((req: string) => Promise<Record<string, unknown>>) | undefined;
+    if (error instanceof SyntaxError && /import|export/.test(error.message) && imp) return await imp(path);
+    throw error;
+  }
   fn(module.exports, req, module, path, dir);
   const binTarget = (globalThis as Record<string, unknown>)['__duskBinTarget'];
   if (typeof binTarget === 'string') {

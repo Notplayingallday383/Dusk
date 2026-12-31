@@ -180,6 +180,7 @@ export const installRequire = (): void => {
 
       try {
         if (resolved.endsWith('.json')) { module.exports = JSON.parse(source); return module.exports; }
+        if (source.charCodeAt(0) === 0xfeff) source = source.slice(1);
         if (source.startsWith('#!')) {
           const newline = source.indexOf('\n');
           source = newline === -1 ? '' : source.slice(newline + 1);

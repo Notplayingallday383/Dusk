@@ -78,7 +78,12 @@ export const createSystemLoader = (builtins: Record<string, Record<string, unkno
     const builtin = builtins[id];
     if (builtin) return registration(builtin, true);
 
-    const source = call('module.readSource', { path: id, mode: 'import' }) as string;
+    let source = call('module.readSource', { path: id, mode: 'import' }) as string;
+    if (source.charCodeAt(0) === 0xfeff) source = source.slice(1);
+    if (source.startsWith('#!')) {
+      const newline = source.indexOf('\n');
+      source = newline === -1 ? '' : source.slice(newline + 1);
+    }
     if (id.endsWith('.json')) return registration(JSON.parse(source));
     if (formats.get(id) === 'cjs') {
       const requireFrom = (globalThis as Record<string, unknown>)['__duskRequireFrom'] as (fromDir: string) => (request: string) => unknown;
