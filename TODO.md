@@ -4,9 +4,10 @@ Gaps between Dusk's native `node:` modules and real Node.js. Items marked
 **verify** were not fully checked against the code yet.
 
 ## child_process (blocks make, cmake, installers)
-- [x] `spawnSync` / `execSync` honor `encoding` (string output) and use the
-      host's stdout/stderr bytes (previously returned empty output for object
-      payloads).
+- [~] `spawnSync` / `execSync` honor `encoding` (string output) — code done,
+      still failing in Terbium: `spawnSync('bash', ...)` returns status 1 with
+      empty stdout. Dusk has no `/bin/bash` host binary (only `/bin/sh`, `/bin/dsh`);
+      the test needs `/bin/sh`, and stderr should be printed to see the error.
 - [ ] Confirm `spawnSync` returns the real exit status (e.g. `exit 3` -> 3).
 - [ ] `error` set with spawn error code (e.g. `ENOENT`) when the program is missing.
 - [ ] `stdio: 'inherit'` passes output through to the terminal.
