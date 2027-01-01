@@ -112,7 +112,7 @@ export const waitForActiveHandles = async (): Promise<void> => {
     // Let script-scheduled microtasks establish handles before deciding the
     // process is idle. Repeat after each release for close callbacks that
     // replace one active handle with another.
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    for (let tick = 0; tick < 4; tick++) await Promise.resolve();
     const state = (globalThis as Record<string, unknown>)['__nodeActiveHandles'] as {
       count: number;
       waiters: Set<() => void>;
