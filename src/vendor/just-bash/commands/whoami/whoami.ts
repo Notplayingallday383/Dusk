@@ -11,10 +11,10 @@ import type { Command, CommandContext, ExecResult } from "../../types.js";
 
 async function whoamiExecute(
   _args: string[],
-  _ctx: CommandContext,
+  ctx: CommandContext,
 ): Promise<ExecResult> {
-  // In sandboxed environment, always return "user"
-  return { stdout: "user\n", stderr: "", exitCode: 0 };
+  const user = ctx.env.get("USER") || ctx.env.get("LOGNAME") || "user";
+  return { stdout: `${user}\n`, stderr: "", exitCode: 0 };
 }
 
 export const whoami: Command = {

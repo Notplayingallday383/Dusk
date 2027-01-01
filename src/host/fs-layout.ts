@@ -386,6 +386,12 @@ export const createLayoutBackend = async (opts: LayoutOptions): Promise<FSBacken
       if (m) return withPersistentEventMount(m, () => m.backend.rm(pathForMount(n, m), options, caller));
       return ephemeral.rm(n, options, caller);
     },
+    async chmod(path, mode, caller) {
+      const n = norm(path);
+      const m = pickMount(n);
+      if (m) return withPersistentEventMount(m, async () => { await m.backend.chmod?.(pathForMount(n, m), mode, caller); });
+      await ephemeral.chmod?.(n, mode, caller);
+    },
     async exists(path, caller) {
       const n = norm(path);
       if (n === '/') return true;

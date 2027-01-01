@@ -80,6 +80,8 @@ const columnize = (items: readonly string[], width: number): string => {
   return out;
 };
 
+const visibleLength = (text: string): number => text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').length;
+
 const isWordChar = (char: string | undefined): boolean => char !== undefined && /[A-Za-z0-9_]/.test(char);
 
 export class KeyReader {
@@ -138,14 +140,40 @@ export class LineEditor {
     let lastWasTab = false;
     let search: { query: string; match: number } | undefined;
 
+    let renderedRow = 0;
+
+    const draw = (text: string, cursorPos: number): void => {
+      const cols = Math.max(1, this.io.columns());
+      const end = visibleLength(text);
+      const endRow = end > 0 && end % cols === 0 ? end / cols - 1 : Math.floor(end / cols);
+      let out = renderedRow > 0 ? `\x1b[${renderedRow}A` : '';
+      out += `\r\x1b[J${text}`;
+      if (cursorPos === end && end > 0 && end % cols === 0) {
+        renderedRow = endRow;
+      } else {
+        const cursorRow = Math.floor(cursorPos / cols);
+        const up = endRow - cursorRow;
+        if (up > 0) out += `\x1b[${up}A`;
+        out += '\r';
+        if (cursorPos % cols > 0) out += `\x1b[${cursorPos % cols}C`;
+        renderedRow = cursorRow;
+      }
+      this.io.write(out);
+    };
+
     const render = (): void => {
       if (search) {
         const found = search.match >= 0 ? this.history.at(search.match) ?? '' : '';
-        this.io.write(`\r(reverse-i-search)\`${search.query}': ${found}\x1b[K`);
+        const text = `(reverse-i-search)\`${search.query}': ${found}`;
+        draw(text, visibleLength(text));
         return;
       }
-      const back = line.length - cursor;
-      this.io.write(`\r${prompt}${line}\x1b[K${back > 0 ? `\x1b[${back}D` : ''}`);
+      draw(prompt + line, visibleLength(prompt) + cursor);
+    };
+
+    const finishLine = (): void => {
+      cursor = line.length;
+      render();
     };
 
     const findBackward = (query: string, from: number): number => {
@@ -197,6 +225,7 @@ export class LineEditor {
         return slash === -1 ? candidate : candidate.slice(slash + 1);
       });
       this.io.write('\r\n' + columnize(shown, this.io.columns()));
+      renderedRow = 0;
     };
 
     this.io.write(prompt);
@@ -205,6 +234,7 @@ export class LineEditor {
       if (input === undefined) continue;
       if (input === null) {
         if (line.length === 0) return null;
+        finishLine();
         this.io.write('\r\n');
         return line;
       }
@@ -245,6 +275,7 @@ export class LineEditor {
       switch (key) {
         case '\r':
         case '\n':
+          finishLine();
           this.io.write('\r\n');
           return line;
         case '\x03':
@@ -322,6 +353,7 @@ export class LineEditor {
           break;
         case '\x0c':
           this.io.write('\x1b[H\x1b[2J');
+          renderedRow = 0;
           break;
         case '\x12':
           search = { query: '', match: -1 };

@@ -53,6 +53,18 @@ function formatDate(date: Date): string {
 }
 
 // Classify suffix for ls -F: / directory, @ symlink, * executable
+function formatPermissions(stat: FsStat): string {
+  const mode = stat.mode ?? (stat.isDirectory ? 0o755 : 0o644);
+  const bits = "rwxrwxrwx";
+  let out = stat.isDirectory ? "d" : "-";
+  for (let i = 0; i < 9; i++) out += mode & (0o400 >> i) ? bits[i] : "-";
+  return out;
+}
+
+function ownerName(ctx: CommandContext): string {
+  return ctx.env.get("USER") || ctx.env.get("LOGNAME") || "user";
+}
+
 function classifySuffix(stat: FsStat): string {
   if (stat.isDirectory) return "/";
   if (stat.isSymbolicLink) return "@";
@@ -146,7 +158,7 @@ export const lsCommand: Command = {
         try {
           const stat = await ctx.fs.stat(fullPath);
           if (longFormat) {
-            const mode = stat.isDirectory ? "drwxr-xr-x" : "-rw-r--r--";
+            const mode = formatPermissions(stat);
             const suffix = classifyFiles
               ? classifySuffix(await ctx.fs.lstat(fullPath))
               : stat.isDirectory
@@ -158,7 +170,7 @@ export const lsCommand: Command = {
               : String(size).padStart(5);
             const mtime = stat.mtime ?? new Date(0);
             const dateStr = formatDate(mtime);
-            stdout += `${mode} 1 user user ${sizeStr} ${dateStr} ${path}${suffix}\n`;
+            stdout += `${mode} 1 ${ownerName(ctx)} ${ownerName(ctx)} ${sizeStr} ${dateStr} ${path}${suffix}\n`;
           } else {
             const suffix = classifyFiles
               ? classifySuffix(await ctx.fs.lstat(fullPath))
@@ -279,7 +291,7 @@ async function listGlob(
       const fullPath = ctx.fs.resolvePath(ctx.cwd, match);
       try {
         const stat = await ctx.fs.stat(fullPath);
-        const mode = stat.isDirectory ? "drwxr-xr-x" : "-rw-r--r--";
+        const mode = formatPermissions(stat);
         const suffix = classifyFiles
           ? classifySuffix(await ctx.fs.lstat(fullPath))
           : stat.isDirectory
@@ -292,10 +304,10 @@ async function listGlob(
         const mtime = stat.mtime ?? new Date(0);
         const dateStr = formatDate(mtime);
         lines.push(
-          `${mode} 1 user user ${sizeStr} ${dateStr} ${match}${suffix}`,
+          `${mode} 1 ${ownerName(ctx)} ${ownerName(ctx)} ${sizeStr} ${dateStr} ${match}${suffix}`,
         );
       } catch {
-        lines.push(`-rw-r--r-- 1 user user     0 Jan  1 00:00 ${match}`);
+        lines.push(`-rw-r--r-- 1 ${ownerName(ctx)} ${ownerName(ctx)}     0 Jan  1 00:00 ${match}`);
       }
     }
     return { stdout: `${lines.join("\n")}\n`, stderr: "", exitCode: 0 };
@@ -433,7 +445,7 @@ async function listPath(
               fullPath === "/" ? `/${entry}` : `${fullPath}/${entry}`;
             try {
               const entryStat = await ctx.fs.stat(entryPath);
-              const mode = entryStat.isDirectory ? "drwxr-xr-x" : "-rw-r--r--";
+              const mode = formatPermissions(entryStat);
               const suffix = classifyFiles
                 ? classifySuffix(await ctx.fs.lstat(entryPath))
                 : entryStat.isDirectory
@@ -447,7 +459,7 @@ async function listPath(
               const dateStr = formatDate(mtime);
               return {
                 name: entry,
-                line: `${mode} 1 user user ${sizeStr} ${dateStr} ${entry}${suffix}\n`,
+                line: `${mode} 1 ${ownerName(ctx)} ${ownerName(ctx)} ${sizeStr} ${dateStr} ${entry}${suffix}\n`,
               };
             } catch {
               return {
